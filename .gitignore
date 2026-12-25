@@ -1,0 +1,10 @@
+/target/
+/.agents/
+/.refs/
+*.tmp
+*.log
+*.previous
+*.update
+*.partial
+.DS_Store
+Thumbs.db
