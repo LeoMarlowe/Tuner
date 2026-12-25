@@ -191,21 +191,29 @@ impl Updater {
             self.directory.clone(),
         );
         Self::set(&phase, &repaint, Phase::Restarting);
-        std::thread::spawn(move || match apply(&offer, &file, &directory) {
-            Ok(()) => {
-                if let Ok(mut q) = quit.lock() {
-                    *q = true;
+        std::thread::spawn(move || {
+            // Stop the old tray daemon first so the newly launched executable spawns its updated tray daemon cleanly.
+            crate::tray::notify_tray_quit();
+            std::thread::sleep(Duration::from_millis(120));
+            match apply(&offer, &file, &directory) {
+                Ok(()) => {
+                    if let Ok(mut q) = quit.lock() {
+                        *q = true;
+                    }
+                    repaint();
                 }
-                repaint();
+                Err(message) => {
+                    crate::tray::ensure_tray_daemon_running();
+                    Self::set(
+                        &phase,
+                        &repaint,
+                        Phase::Failed {
+                            message,
+                            retry: Some(offer),
+                        },
+                    )
+                }
             }
-            Err(message) => Self::set(
-                &phase,
-                &repaint,
-                Phase::Failed {
-                    message,
-                    retry: Some(offer),
-                },
-            ),
         });
     }
 }

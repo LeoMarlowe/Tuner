@@ -72,6 +72,23 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    // Visual QA helper for capturing the custom dark tray menu
+    #[cfg(windows)]
+    if let Some(pos) = args.iter().position(|a| a == "--screenshot-tray-menu") {
+        if let Some(out) = args.get(pos + 1) {
+            tray::capture_dark_menu_screenshot(std::path::Path::new(out))?;
+            return Ok(());
+        }
+    }
+
+    let data_dir = data_directory()?;
+
+    // Ultra-low-RAM pure-Win32 tray daemon mode (`--tray` or Windows startup `--minimized`):
+    // NEVER loads OpenGL / eframe / NVIDIA drivers (~5–8 MB RAM vs ~85 MB GUI!).
+    if args.iter().any(|a| a == "--tray" || a == "--minimized") {
+        return tray::run_tray_daemon(data_dir);
+    }
+
     let pending_update = updater::PendingLaunch::take();
 
     // Prevent duplicate GUI instances unless running automated screenshot capture or update handoff
@@ -86,8 +103,8 @@ fn main() -> Result<()> {
             None
         };
 
-    let start_minimized = args.iter().any(|a| a == "--minimized");
-    let data_dir = data_directory()?;
+    // Ensure the lightweight pure-Win32 tray icon & hotkey daemon is running alongside the GUI
+    tray::ensure_tray_daemon_running();
 
     let init_size = std::env::var("TUNER_WINDOW_SIZE")
         .ok()
@@ -114,7 +131,7 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             chrome::style_window(cc);
-            let app = ui::TunerApp::new(cc, data_dir, start_minimized);
+            let app = ui::TunerApp::new(cc, data_dir);
             if let Some(update) = pending_update {
                 let _ = update.acknowledge();
                 let _ = std::thread::Builder::new()

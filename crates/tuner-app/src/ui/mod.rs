@@ -28,7 +28,7 @@ use crate::file_dialog::{pick_atmos_media_file, pick_export_save_path, pick_open
 use crate::nyx::{dim_for_visibility, Field, Preset};
 use crate::startup::{is_autostart_enabled, set_autostart};
 use crate::theme::*;
-use crate::tray::{spawn_tray, TrayAction, TrayHandle};
+use crate::tray;
 use crate::updater::{Phase as UpdatePhase, Updater};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, Frame, Layout, Margin, Rect, RichText,
@@ -98,8 +98,6 @@ pub struct TunerApp {
     atmos_player: AtmosPlayer,
     atmos_ui: AtmosUiState,
     device_rx: mpsc::Receiver<DeviceEvent>,
-    tray_rx: mpsc::Receiver<TrayAction>,
-    tray: TrayHandle,
     updater: Updater,
     setup_rx: Option<mpsc::Receiver<(Result<(), String>, String)>>,
     smooth_scroll_rem: f32,
@@ -108,17 +106,19 @@ pub struct TunerApp {
     show_import: bool,
     toast: Option<(String, Instant)>,
     dirty_since: Option<Instant>,
+    config_mtime: Option<std::time::SystemTime>,
+    last_config_poll: Instant,
     allow_close: bool,
     hidden_to_tray: bool,
     last_telemetry: ApoTelemetryPod,
     device_picker_open: bool,
-    start_minimized_pending: bool,
 }
 
 impl TunerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf, start_minimized: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Self {
         install(&cc.egui_ctx);
         let config_path = data_dir.join("config.json");
+        let config_mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         let mut store = TunerStore::load(&config_path);
 
         let hrirs = discover_hrirs(&[data_dir.join("hrir")]);
@@ -175,10 +175,6 @@ impl TunerApp {
         let ctx_dev = cc.egui_ctx.clone();
         spawn_device_watcher(dev_tx, move || ctx_dev.request_repaint());
 
-        let (tray_tx, tray_rx) = mpsc::channel();
-        let ctx_tray = cc.egui_ctx.clone();
-        let tray = spawn_tray(tray_tx, store.global_hotkeys, move || ctx_tray.request_repaint());
-
         let ctx_upd = cc.egui_ctx.clone();
         let updater = Updater::new(&data_dir, move || ctx_upd.request_repaint());
 
@@ -205,8 +201,6 @@ impl TunerApp {
             atmos_player: AtmosPlayer::new(initial_hrir, initial_params),
             atmos_ui: AtmosUiState::default(),
             device_rx,
-            tray_rx,
-            tray,
             updater,
             setup_rx: None,
             smooth_scroll_rem: 0.0,
@@ -215,11 +209,12 @@ impl TunerApp {
             show_import: false,
             toast: None,
             dirty_since: None,
+            config_mtime,
+            last_config_poll: Instant::now(),
             allow_close: false,
             hidden_to_tray: false,
             last_telemetry: ApoTelemetryPod::default(),
             device_picker_open: false,
-            start_minimized_pending: start_minimized,
         };
         if let Ok(demo) = std::env::var("TUNER_DEMO_VIEW") {
             match demo.as_str() {
@@ -357,16 +352,18 @@ impl TunerApp {
     }
 
     fn sync_tray_state(&self) {
-        if let Some(active) = self.active_device() {
-            self.tray
-                .update(&active.display_name, active.active_slot, active.enabled);
-        }
+        tray::notify_tray_reload();
     }
 
     fn save_now(&mut self) {
         self.store.last_selected_device_id = self.selected_device_id.clone();
         if let Err(err) = self.store.save(&self.config_path) {
             log::warn!("Failed to save config: {err}");
+        } else {
+            self.config_mtime = std::fs::metadata(&self.config_path)
+                .and_then(|m| m.modified())
+                .ok();
+            tray::notify_tray_reload();
         }
         self.dirty_since = None;
     }
@@ -468,22 +465,53 @@ impl TunerApp {
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.hidden_to_tray = true;
         self.save_now();
-        chrome::hide_main_window();
-        ctx.request_repaint_after(Duration::from_millis(250));
+        tray::ensure_tray_daemon_running();
+        tray::notify_tray_reload();
+        // If Atmos Studio or Audition is actively streaming audio inside the GUI, hide window instead of killing audio.
+        if self.atmos_player.is_playing() || self.audition.is_playing() {
+            self.hidden_to_tray = true;
+            chrome::hide_main_window();
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            // Normal daily use: exit the OpenGL GUI completely so NVIDIA's ~85 MB driver unloads!
+            // The pure-Win32 tray daemon (~5–8 MB) + 480 KB APO keep running seamlessly.
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.audition.stop();
         self.atmos_player.stop();
-        self.tray.destroy();
         self.save_now();
+        tray::notify_tray_quit();
         self.allow_close = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        if tray::take_force_quit_signal() {
+            self.audition.stop();
+            self.atmos_player.stop();
+            self.save_now();
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // Sync changes made from the dark tray menu or global hotkeys while GUI is open
+        if self.dirty_since.is_none() && self.last_config_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_config_poll = Instant::now();
+            if let Ok(mtime) = std::fs::metadata(&self.config_path).and_then(|m| m.modified()) {
+                if self.config_mtime.map(|prev| mtime > prev).unwrap_or(false) {
+                    self.config_mtime = Some(mtime);
+                    self.store = TunerStore::load(&self.config_path);
+                    self.publish_all_devices_to_ipc();
+                }
+            }
+        }
+
         if let Some(rx) = &self.setup_rx {
             if let Ok((res, success_msg)) = rx.try_recv() {
                 self.setup_rx = None;
@@ -510,48 +538,6 @@ impl TunerApp {
                         }
                         self.publish_active_device();
                     }
-                }
-            }
-        }
-
-        while let Ok(act) = self.tray_rx.try_recv() {
-            match act {
-                TrayAction::ShowWindow => {
-                    self.hidden_to_tray = false;
-                    chrome::show_and_focus_main_window();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::TogglePower => {
-                    let dev = self.active_device_mut();
-                    dev.enabled = !dev.enabled;
-                    let on = dev.enabled;
-                    let name = dev.display_name.clone();
-                    self.publish_active_device();
-                    self.save_now();
-                    self.toast(if on {
-                        format!("Audio processing active ({name})")
-                    } else {
-                        format!("Bypassed ({name})")
-                    });
-                }
-                TrayAction::CycleProfile => {
-                    let dev = self.active_device_mut();
-                    let next_idx = ((dev.active_slot as usize) + 1) % tuner_core::profile::ProfileSlot::ALL.len();
-                    let next_slot = tuner_core::profile::ProfileSlot::ALL[next_idx];
-                    dev.active_slot = next_slot;
-                    self.publish_active_device();
-                    self.save_now();
-                    self.toast(format!("Switched profile to {}", next_slot.title()));
-                }
-                TrayAction::SelectProfile(slot) => {
-                    let dev = self.active_device_mut();
-                    dev.active_slot = slot;
-                    self.publish_active_device();
-                    self.save_now();
-                }
-                TrayAction::Quit => {
-                    self.quit_app(ctx);
                 }
             }
         }
@@ -629,7 +615,6 @@ impl Drop for TunerApp {
     fn drop(&mut self) {
         self.audition.stop();
         self.atmos_player.stop();
-        self.tray.destroy();
     }
 }
 
@@ -639,11 +624,6 @@ impl eframe::App for TunerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.start_minimized_pending {
-            self.start_minimized_pending = false;
-            self.hide_to_tray(ctx);
-        }
-
         // Background GitHub release update check & seamless self-update handoff
         self.updater.tick();
         if self.updater.should_quit() {
@@ -651,8 +631,12 @@ impl eframe::App for TunerApp {
             return;
         }
 
-        // Intercept OS close requests (Alt+F4, taskbar close) to minimize silently to system tray
-        if ctx.input(|i| i.viewport().close_requested()) && self.store.minimize_to_tray && !self.allow_close {
+        // Intercept OS close requests (Alt+F4, taskbar close, or Quit from tray)
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if tray::take_force_quit_signal() || !self.store.minimize_to_tray {
+                self.quit_app(ctx);
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
             return;
@@ -713,7 +697,6 @@ impl eframe::App for TunerApp {
                     image::ColorType::Rgba8,
                 );
                 if std::env::var_os("TUNER_AUTOSHOT_EXIT").is_some() {
-                    self.tray.destroy();
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1575,7 +1558,7 @@ impl TunerApp {
                     Err(err) => self.toast(format!("Startup update failed: {err}")),
                 },
                 SettingsAction::ToggleHotkeys(on) => {
-                    self.tray.set_hotkeys_enabled(on);
+                    self.save_now();
                     self.toast(if on {
                         "Global shortcuts enabled (Ctrl+Alt+T / Ctrl+Alt+P)"
                     } else {

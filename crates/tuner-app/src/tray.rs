@@ -1,115 +1,208 @@
-//! Native Windows System Tray icon, context menu, and global keyboard shortcuts
-//! (`Ctrl+Alt+T` toggle active/bypass, `Ctrl+Alt+P` cycle profile) via Win32 `Shell_NotifyIconW`.
+//! Ultra-low-RAM pure-Win32 System Tray Daemon, Global Shortcuts (`Ctrl+Alt+T`, `Ctrl+Alt+P`),
+//! and Bespoke Dark Obsidian Rounded Custom Tray Menu.
+//!
+//! Runs completely without OpenGL / `eframe` / GPU drivers (`tuner.exe --tray` or `--minimized`),
+//! keeping background RAM at ~5–8 MB while maintaining live per-device IPC, hotplug detection,
+//! global hotkeys, instant left-click GUI launch/restore, and a custom dark menu matching Tuner's UI.
 
-use std::sync::{mpsc, Arc, Mutex};
-use tuner_core::profile::ProfileSlot;
+use std::path::{Path, PathBuf};
+use tuner_core::ipc::{DspParamsPod, SharedMemory};
+use tuner_core::profile::{discover_hrirs, ProfileSlot, TunerStore};
 
-#[derive(Clone, Debug)]
-pub enum TrayAction {
-    ShowWindow,
-    TogglePower,
-    CycleProfile,
-    SelectProfile(ProfileSlot),
-    Quit,
-}
-
-#[derive(Clone, Debug)]
-pub struct TrayState {
-    pub device_name: String,
-    pub active_slot: ProfileSlot,
-    pub enabled: bool,
-    pub hotkeys_enabled: bool,
-}
-
-impl Default for TrayState {
-    fn default() -> Self {
-        Self {
-            device_name: "Default Audio".into(),
-            active_slot: ProfileSlot::Game,
-            enabled: true,
-            hotkeys_enabled: true,
-        }
-    }
-}
-
-pub struct TrayHandle {
-    state: Arc<Mutex<TrayState>>,
-    #[cfg(windows)]
-    hwnd: Arc<std::sync::atomic::AtomicIsize>,
-}
-
-impl TrayHandle {
-    pub fn update(&self, device_name: &str, active_slot: ProfileSlot, enabled: bool) {
-        if let Ok(mut g) = self.state.lock() {
-            g.device_name = device_name.to_string();
-            g.active_slot = active_slot;
-            g.enabled = enabled;
-        }
-        self.post(WM_TRAY_REFRESH);
-    }
-
-    pub fn set_hotkeys_enabled(&self, enabled: bool) {
-        if let Ok(mut g) = self.state.lock() {
-            g.hotkeys_enabled = enabled;
-        }
-        self.post(WM_TRAY_HOTKEYS);
-    }
-
-    /// Cleanly removes the tray icon and unregisters global hotkeys on app exit.
-    pub fn destroy(&self) {
-        self.post(WM_TRAY_DESTROY);
-    }
-
-    fn post(&self, msg: u32) {
-        #[cfg(windows)]
-        {
-            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-            let raw = self.hwnd.load(std::sync::atomic::Ordering::Acquire);
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(raw as *mut core::ffi::c_void),
-                        msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = msg;
-    }
-}
+#[cfg(windows)]
+const TRAY_WINDOW_CLASS: &str = "TunerTrayMessageWindow";
+#[cfg(windows)]
+const MENU_WINDOW_CLASS: &str = "TunerDarkTrayMenuWindow";
+#[cfg(windows)]
+const TRAY_DAEMON_MUTEX: &str = "Local\\TunerTrayDaemon_v1";
+#[cfg(windows)]
+const FORCE_QUIT_EVENT: &str = "Local\\TunerForceQuitEvent_v1";
 
 #[cfg(windows)]
 const WM_TRAY_ICON: u32 = 0x8001;
 #[cfg(windows)]
-const WM_TRAY_REFRESH: u32 = 0x8002;
+const WM_TRAY_RELOAD_CONFIG: u32 = 0x8002;
 #[cfg(windows)]
-const WM_TRAY_HOTKEYS: u32 = 0x8003;
+const WM_TRAY_DEVICE_EVENT: u32 = 0x8003;
 #[cfg(windows)]
 const WM_TRAY_DESTROY: u32 = 0x8004;
+
 #[cfg(windows)]
 const HOTKEY_TOGGLE_POWER: i32 = 1;
 #[cfg(windows)]
 const HOTKEY_CYCLE_PROFILE: i32 = 2;
-#[cfg(windows)]
-const CMD_OPEN: u32 = 1001;
-#[cfg(windows)]
-const CMD_TOGGLE_POWER: u32 = 1002;
-#[cfg(windows)]
-const CMD_PROFILE_BASE: u32 = 1100;
-#[cfg(windows)]
-const CMD_QUIT: u32 = 1999;
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Ensure the lightweight pure-Win32 tray daemon is running in the background.
+/// Safe to call on GUI startup; no-op if already running or during headless screenshot runs.
+pub fn ensure_tray_daemon_running() {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("TUNER_FRAME").is_some() {
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+        let cls = wide(TRAY_WINDOW_CLASS);
+        let existing = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) };
+        if let Ok(hwnd) = existing {
+            if !hwnd.0.is_null() {
+                return;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--tray").creation_flags(CREATE_NO_WINDOW);
+            if let Some(dir) = std::env::var_os("TUNER_DATA") {
+                cmd.env("TUNER_DATA", dir);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+}
+
+/// Notify the running tray daemon to reload `config.json` (updates tray icon, tooltip, and hotkeys).
+pub fn notify_tray_reload() {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+        let cls = wide(TRAY_WINDOW_CLASS);
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                if !hwnd.0.is_null() {
+                    let _ = PostMessageW(hwnd, WM_TRAY_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+/// Ask the running tray daemon to shut down cleanly (used on full Quit or self-update handoff).
+pub fn notify_tray_quit() {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+        let cls = wide(TRAY_WINDOW_CLASS);
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                if !hwnd.0.is_null() {
+                    let _ = PostMessageW(hwnd, WM_TRAY_DESTROY, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+/// Check (and reset) whether the tray daemon requested the GUI to perform a full Quit.
+pub fn take_force_quit_signal() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenEventW, ResetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_ACCESS_RIGHTS,
+        };
+        let name = wide(FORCE_QUIT_EVENT);
+        unsafe {
+            let Ok(h) = OpenEventW(
+                EVENT_MODIFY_STATE | SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+                false,
+                PCWSTR(name.as_ptr()),
+            ) else {
+                return false;
+            };
+            let signaled = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+            if signaled {
+                let _ = ResetEvent(h);
+            }
+            let _ = CloseHandle(h);
+            signaled
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Find an already-open Tuner GUI window and bring it to the foreground, or launch `tuner.exe` cleanly.
+#[cfg(windows)]
+fn open_or_focus_gui() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let title = wide("Tuner");
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--ui");
+        if let Some(dir) = std::env::var_os("TUNER_DATA") {
+            cmd.env("TUNER_DATA", dir);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+/// Signal any open Tuner GUI window to exit completely (not minimize to tray).
+#[cfg(windows)]
+fn signal_gui_force_quit() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+
+    unsafe {
+        let ev_name = wide(FORCE_QUIT_EVENT);
+        if let Ok(ev) = CreateEventW(None, true, false, PCWSTR(ev_name.as_ptr())) {
+            let _ = SetEvent(ev);
+            let title = wide("Tuner");
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            // Brief grace wait so GUI reads the signaled event before we close our handle
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = CloseHandle(ev);
+        }
+    }
+}
+
+/// Ask Windows Memory Manager to trim unused initialization pages from our pure-Win32 tray daemon.
+#[cfg(windows)]
+fn trim_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(hprocess: isize, min: usize, max: usize) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// Build a crisp 32x32 Win32 HICON matching Tuner's acoustic medallion logo.
-/// `active == true`: vibrant acoustic blue wave rings; `active == false`: muted grey bypass icon.
 #[cfg(windows)]
 unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessaging::HICON {
     use windows::Win32::Graphics::Gdi::{
@@ -155,7 +248,7 @@ unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessa
                 let (mut r, mut g, mut b) = (22.0_f32, 22.0_f32, 26.0_f32);
                 if dist < 3.6 {
                     let k = (3.6 - dist).clamp(0.0, 1.0);
-                    let core_v = if active { 244.0 } else { 130.0 };
+                    let core_v = if active { 245.0 } else { 130.0 };
                     r = r * (1.0 - k) + core_v * k;
                     g = g * (1.0 - k) + core_v * k;
                     b = b * (1.0 - k) + core_v * k;
@@ -195,16 +288,21 @@ unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessa
     icon
 }
 
+/// Run the ultra-low-RAM pure-Win32 Tray Daemon (`tuner.exe --tray` / `--minimized`).
+/// Never loads OpenGL, `eframe`, or GPU drivers (~5–8 MB RAM).
 #[cfg(windows)]
-pub fn spawn_tray(
-    tx: mpsc::Sender<TrayAction>,
-    hotkeys_initial: bool,
-    repaint: impl Fn() + Send + Sync + 'static,
-) -> TrayHandle {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
+    use crate::audio_devices::{
+        enumerate_playback_devices, set_default_playback_device, spawn_device_watcher,
+        AudioDeviceInfo, DeviceEvent,
+    };
+    use std::sync::mpsc;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     };
@@ -213,21 +311,217 @@ pub fn spawn_tray(
         NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
-        GWLP_USERDATA, HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
-    struct TrayCtx {
-        tx: mpsc::Sender<TrayAction>,
-        state: Arc<Mutex<TrayState>>,
-        repaint: Arc<dyn Fn() + Send + Sync>,
+    // Single tray daemon instance guard
+    let mtx_name = wide(TRAY_DAEMON_MUTEX);
+    let _mtx = unsafe {
+        let h = CreateMutexW(None, false, PCWSTR(mtx_name.as_ptr()))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return Ok(());
+        }
+        h
+    };
+
+    struct DaemonCtx {
+        config_path: PathBuf,
+        store: TunerStore,
+        shm: Option<SharedMemory>,
+        devices: Vec<AudioDeviceInfo>,
+        default_atmos: String,
+        default_atmos_dry: String,
+        active_endpoint_id: String,
+        active_device_name: String,
+        dev_rx: mpsc::Receiver<DeviceEvent>,
         icon_active: windows::Win32::UI::WindowsAndMessaging::HICON,
         icon_bypassed: windows::Win32::UI::WindowsAndMessaging::HICON,
-        cleaned_up: std::sync::atomic::AtomicBool,
+        menu_hwnd: Option<HWND>,
+        cleaned_up: bool,
+    }
+
+    impl DaemonCtx {
+        fn sync_from_disk_and_devices(&mut self, hwnd: HWND) {
+            self.store = TunerStore::load(&self.config_path);
+            let devices = enumerate_playback_devices();
+            for d in &devices {
+                let entry = self.store.ensure_device(&d.endpoint_id, &d.friendly_name);
+                if entry.auto_hrir_cinema.is_empty() && !self.default_atmos.is_empty() {
+                    entry.auto_hrir_cinema = self.default_atmos.clone();
+                }
+                if entry.auto_hrir_performance.is_empty() && !self.default_atmos_dry.is_empty() {
+                    entry.auto_hrir_performance = self.default_atmos_dry.clone();
+                }
+            }
+            let chosen = if self.store.follow_default_device {
+                devices
+                    .iter()
+                    .find(|d| d.is_default)
+                    .or_else(|| devices.first())
+            } else if !self.store.last_selected_device_id.is_empty() {
+                devices
+                    .iter()
+                    .find(|d| d.endpoint_id.eq_ignore_ascii_case(&self.store.last_selected_device_id))
+                    .or_else(|| devices.iter().find(|d| d.is_default))
+                    .or_else(|| devices.first())
+            } else {
+                devices.iter().find(|d| d.is_default).or_else(|| devices.first())
+            };
+
+            if let Some(d) = chosen {
+                self.active_endpoint_id = d.endpoint_id.clone();
+                self.active_device_name = d.friendly_name.clone();
+            } else if !self.store.last_selected_device_id.is_empty() {
+                self.active_endpoint_id = self.store.last_selected_device_id.clone();
+                self.active_device_name = self
+                    .store
+                    .devices
+                    .get(&self.active_endpoint_id)
+                    .map(|c| c.display_name.clone())
+                    .unwrap_or_else(|| "Default Output".into());
+            } else {
+                self.active_endpoint_id = "default".into();
+                self.active_device_name = "Default Output".into();
+                self.store.ensure_device("default", "Default Output");
+            }
+            self.devices = devices;
+
+            self.publish_ipc();
+            unsafe {
+                sync_hotkeys(hwnd, self.store.global_hotkeys);
+                self.refresh_tray_icon(hwnd);
+            }
+        }
+
+        fn switch_output_index(&mut self, hwnd: HWND, idx: usize) {
+            let menu_devs = self.menu_devices();
+            let Some((ep_id, name)) = menu_devs.get(idx).map(|(id, n, _)| (id.clone(), n.clone()))
+            else {
+                return;
+            };
+            let _ = set_default_playback_device(&ep_id);
+            self.active_endpoint_id = ep_id.clone();
+            self.active_device_name = name.clone();
+            self.store.ensure_device(&ep_id, &name);
+            self.store.last_selected_device_id = ep_id;
+            let _ = self.store.save(&self.config_path);
+            self.sync_from_disk_and_devices(hwnd);
+        }
+
+        /// Non-Hands-Free active outputs shown in the quick tray switcher (max 5 to keep menu compact).
+        fn menu_devices(&self) -> Vec<(String, String, bool)> {
+            let mut list: Vec<(String, String, bool)> = self
+                .devices
+                .iter()
+                .filter(|d| !d.is_hands_free)
+                .take(5)
+                .map(|d| (d.endpoint_id.clone(), d.friendly_name.clone(), d.is_default))
+                .collect();
+            if list.is_empty() {
+                list.push((
+                    self.active_endpoint_id.clone(),
+                    self.active_device_name.clone(),
+                    true,
+                ));
+            }
+            list
+        }
+
+        fn publish_ipc(&mut self) {
+            if self.shm.is_none() {
+                self.shm = SharedMemory::open_default().ok();
+            }
+            if let Some(ref shm) = self.shm {
+                for cfg in self.store.devices.values() {
+                    shm.publish_device(&cfg.endpoint_id, &DspParamsPod::from_device(cfg));
+                }
+                if let Some(active) = self.store.devices.get(&self.active_endpoint_id) {
+                    shm.publish_default(&active.endpoint_id, &DspParamsPod::from_device(active));
+                }
+            }
+        }
+
+        fn active_state(&self) -> (String, ProfileSlot, bool) {
+            if let Some(dev) = self.store.devices.get(&self.active_endpoint_id) {
+                (dev.display_name.clone(), dev.active_slot, dev.enabled)
+            } else {
+                (self.active_device_name.clone(), ProfileSlot::Game, true)
+            }
+        }
+
+        fn toggle_power(&mut self, hwnd: HWND) {
+            let dev = self
+                .store
+                .ensure_device(&self.active_endpoint_id, &self.active_device_name);
+            dev.enabled = !dev.enabled;
+            let _ = self.store.save(&self.config_path);
+            self.publish_ipc();
+            unsafe { self.refresh_tray_icon(hwnd) };
+        }
+
+        fn select_profile(&mut self, hwnd: HWND, slot: ProfileSlot) {
+            let dev = self
+                .store
+                .ensure_device(&self.active_endpoint_id, &self.active_device_name);
+            dev.active_slot = slot;
+            let _ = self.store.save(&self.config_path);
+            self.publish_ipc();
+            unsafe { self.refresh_tray_icon(hwnd) };
+        }
+
+        fn cycle_profile(&mut self, hwnd: HWND) {
+            let (_, cur, _) = self.active_state();
+            let next = ProfileSlot::ALL[(cur as usize + 1) % ProfileSlot::ALL.len()];
+            self.select_profile(hwnd, next);
+        }
+
+        unsafe fn refresh_tray_icon(&self, hwnd: HWND) {
+            let (name, slot, enabled) = self.active_state();
+            let tip = format!(
+                "Tuner — {} ({}{})",
+                name,
+                slot.title(),
+                if enabled { "" } else { ", Bypassed" }
+            );
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_TIP | NIF_ICON,
+                hIcon: if enabled {
+                    self.icon_active
+                } else {
+                    self.icon_bypassed
+                },
+                ..Default::default()
+            };
+            set_tooltip(&mut nid, &tip);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+
+        unsafe fn cleanup(&mut self, hwnd: HWND) {
+            if self.cleaned_up {
+                return;
+            }
+            self.cleaned_up = true;
+            if let Some(mh) = self.menu_hwnd.take() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(mh);
+            }
+            sync_hotkeys(hwnd, false);
+            let nid = NOTIFYICONDATAW {
+                cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyIcon(self.icon_active);
+            let _ = DestroyIcon(self.icon_bypassed);
+        }
     }
 
     fn set_tooltip(nid: &mut NOTIFYICONDATAW, text: &str) {
@@ -247,261 +541,937 @@ pub fn spawn_tray(
         }
     }
 
-    unsafe fn cleanup_tray(hwnd: HWND, ctx: &TrayCtx) {
-        if ctx.cleaned_up.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        sync_hotkeys(hwnd, false);
-        let nid = NOTIFYICONDATAW {
-            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            ..Default::default()
-        };
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        let _ = DestroyIcon(ctx.icon_active);
-        let _ = DestroyIcon(ctx.icon_bypassed);
-    }
-
-    unsafe extern "system" fn wnd_proc(
+    unsafe extern "system" fn daemon_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayCtx;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DaemonCtx;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let ctx = &*ptr;
+        let ctx = &mut *ptr;
 
-        if msg == WM_HOTKEY {
-            let id = wparam.0 as i32;
-            if id == HOTKEY_TOGGLE_POWER {
-                let _ = ctx.tx.send(TrayAction::TogglePower);
-                (ctx.repaint)();
-            } else if id == HOTKEY_CYCLE_PROFILE {
-                let _ = ctx.tx.send(TrayAction::CycleProfile);
-                (ctx.repaint)();
-            }
-            return LRESULT(0);
-        }
-
-        if msg == WM_TRAY_HOTKEYS {
-            let on = ctx.state.lock().map(|s| s.hotkeys_enabled).unwrap_or(false);
-            sync_hotkeys(hwnd, on);
-            return LRESULT(0);
-        }
-
-        if msg == WM_TRAY_DESTROY {
-            cleanup_tray(hwnd, ctx);
-            PostQuitMessage(0);
-            return LRESULT(0);
-        }
-
-        if msg == WM_TRAY_REFRESH {
-            let (tip, enabled) = if let Ok(st) = ctx.state.lock() {
-                (
-                    format!(
-                        "Tuner - {} ({}{})",
-                        st.device_name,
-                        st.active_slot.title(),
-                        if st.enabled { "" } else { ", Bypassed" }
-                    ),
-                    st.enabled,
-                )
-            } else {
-                ("Tuner".to_string(), true)
-            };
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_TIP | NIF_ICON,
-                hIcon: if enabled {
-                    ctx.icon_active
-                } else {
-                    ctx.icon_bypassed
-                },
-                ..Default::default()
-            };
-            set_tooltip(&mut nid, &tip);
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            return LRESULT(0);
-        }
-
-        if msg == WM_TRAY_ICON {
-            let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                let _ = ctx.tx.send(TrayAction::ShowWindow);
-                (ctx.repaint)();
+        match msg {
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                if id == HOTKEY_TOGGLE_POWER {
+                    ctx.toggle_power(hwnd);
+                } else if id == HOTKEY_CYCLE_PROFILE {
+                    ctx.cycle_profile(hwnd);
+                }
                 return LRESULT(0);
             }
-            if ev == WM_RBUTTONUP {
-                let st = ctx.state.lock().map(|g| g.clone()).unwrap_or_default();
-                if let Ok(menu) = CreatePopupMenu() {
-                    let header = wide(&format!("Device: {}", st.device_name));
-                    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-                    let pwr_label = wide(if st.enabled {
-                        "Audio Processing: On  (Ctrl+Alt+T)"
-                    } else {
-                        "Audio Processing: Bypassed  (Ctrl+Alt+T)"
-                    });
-                    let pwr_flags = if st.enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
-                    let _ = AppendMenuW(menu, pwr_flags, CMD_TOGGLE_POWER as usize, PCWSTR(pwr_label.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-                    for slot in ProfileSlot::ALL {
-                        let label = wide(slot.title());
-                        let flags = if slot == st.active_slot {
-                            MF_STRING | MF_CHECKED
-                        } else {
-                            MF_STRING
-                        };
-                        let _ = AppendMenuW(
-                            menu,
-                            flags,
-                            (CMD_PROFILE_BASE + slot as u32) as usize,
-                            PCWSTR(label.as_ptr()),
-                        );
+            WM_TRAY_RELOAD_CONFIG => {
+                ctx.sync_from_disk_and_devices(hwnd);
+                return LRESULT(0);
+            }
+            WM_TRAY_DEVICE_EVENT => {
+                let mut changed = false;
+                while ctx.dev_rx.try_recv().is_ok() {
+                    changed = true;
+                }
+                if changed {
+                    ctx.sync_from_disk_and_devices(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_TRAY_DESTROY => {
+                ctx.cleanup(hwnd);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_MENU_ACTION => {
+                ctx.menu_hwnd = None;
+                let cmd = wparam.0 as u32;
+                match cmd {
+                    MENU_CMD_TOGGLE_POWER => ctx.toggle_power(hwnd),
+                    MENU_CMD_OPEN => open_or_focus_gui(),
+                    MENU_CMD_QUIT => {
+                        signal_gui_force_quit();
+                        ctx.cleanup(hwnd);
+                        PostQuitMessage(0);
                     }
-
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let open_w = wide("Open Tuner");
-                    let quit_w = wide("Quit Tuner");
-                    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, PCWSTR(open_w.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(quit_w.as_ptr()));
-
+                    c if (MENU_CMD_PROFILE_BASE..MENU_CMD_PROFILE_BASE + 7).contains(&c) => {
+                        let slot = ProfileSlot::from_u8((c - MENU_CMD_PROFILE_BASE) as u8);
+                        ctx.select_profile(hwnd, slot);
+                    }
+                    c if (MENU_CMD_DEVICE_BASE..MENU_CMD_DEVICE_BASE + 16).contains(&c) => {
+                        ctx.switch_output_index(hwnd, (c - MENU_CMD_DEVICE_BASE) as usize);
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_TRAY_ICON => {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    if let Some(mh) = ctx.menu_hwnd.take() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(mh);
+                    }
+                    open_or_focus_gui();
+                    return LRESULT(0);
+                }
+                if ev == WM_RBUTTONUP {
+                    if let Some(mh) = ctx.menu_hwnd.take() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(mh);
+                    }
+                    // Refresh latest config & devices before showing dark menu
+                    ctx.sync_from_disk_and_devices(hwnd);
+                    let (dev_name, active_slot, enabled) = ctx.active_state();
+                    let devices_for_menu: Vec<(String, bool)> = ctx
+                        .menu_devices()
+                        .into_iter()
+                        .map(|(_, name, is_def)| (name, is_def))
+                        .collect();
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    let _ = SetForegroundWindow(hwnd);
-                    let chosen = TrackPopupMenu(
-                        menu,
-                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                        pt.x,
-                        pt.y,
-                        0,
+                    ctx.menu_hwnd = show_dark_tray_menu(
                         hwnd,
-                        None,
+                        pt,
+                        dev_name,
+                        devices_for_menu,
+                        active_slot,
+                        enabled,
                     );
-                    let _ = DestroyMenu(menu);
+                    return LRESULT(0);
+                }
+            }
+            _ => {}
+        }
 
-                    let cmd = chosen.0 as u32;
-                    if cmd == CMD_OPEN {
-                        let _ = ctx.tx.send(TrayAction::ShowWindow);
-                        (ctx.repaint)();
-                    } else if cmd == CMD_TOGGLE_POWER {
-                        let _ = ctx.tx.send(TrayAction::TogglePower);
-                        (ctx.repaint)();
-                    } else if cmd == CMD_QUIT {
-                        cleanup_tray(hwnd, ctx);
-                        let _ = ctx.tx.send(TrayAction::Quit);
-                        (ctx.repaint)();
-                    } else if cmd >= CMD_PROFILE_BASE && cmd < CMD_PROFILE_BASE + 7 {
-                        let slot = ProfileSlot::from_u8((cmd - CMD_PROFILE_BASE) as u8);
-                        let _ = ctx.tx.send(TrayAction::SelectProfile(slot));
-                        (ctx.repaint)();
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = wide(TRAY_WINDOW_CLASS);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(daemon_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(wide("TunerTray").as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            None,
+        )?;
+
+        let (dev_tx, dev_rx) = mpsc::channel();
+        let hwnd_raw = hwnd.0 as isize;
+        spawn_device_watcher(dev_tx, move || {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut core::ffi::c_void),
+                WM_TRAY_DEVICE_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
+
+        let hrirs = discover_hrirs(&[data_dir.join("hrir")]);
+        let default_atmos = hrirs
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("atmos"))
+            .map(|h| h.path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let default_atmos_dry = hrirs
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("atmos-"))
+            .map(|h| h.path.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let config_path = data_dir.join("config.json");
+        let icon_active = create_tray_hicon(true);
+        let icon_bypassed = create_tray_hicon(false);
+        let ctx = Box::new(DaemonCtx {
+            config_path,
+            store: TunerStore::default(),
+            shm: SharedMemory::open_default().ok(),
+            devices: Vec::new(),
+            default_atmos,
+            default_atmos_dry,
+            active_endpoint_id: String::new(),
+            active_device_name: "Default Output".into(),
+            dev_rx,
+            icon_active,
+            icon_bypassed,
+            menu_hwnd: None,
+            cleaned_up: false,
+        });
+        let ctx_ptr = Box::into_raw(ctx);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+
+        // Register notification icon first, then populate live state
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: icon_active,
+            ..Default::default()
+        };
+        set_tooltip(&mut nid, "Tuner — Audio Engine");
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        (*ctx_ptr).sync_from_disk_and_devices(hwnd);
+        trim_working_set();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Box::from_raw(ctx_ptr);
+        let _ = CloseHandle(_mtx);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn run_tray_daemon(_data_dir: PathBuf) -> anyhow::Result<()> {
+    Ok(())
+}
+
+// =================================================================================================
+// Bespoke Dark Obsidian Rounded Custom Win32 Tray Menu (matches Tuner's #141416 / #26262A palette)
+// =================================================================================================
+
+#[cfg(windows)]
+const WM_MENU_ACTION: u32 = 0x8010;
+#[cfg(windows)]
+const MENU_CMD_TOGGLE_POWER: u32 = 100;
+#[cfg(windows)]
+const MENU_CMD_OPEN: u32 = 101;
+#[cfg(windows)]
+const MENU_CMD_QUIT: u32 = 102;
+#[cfg(windows)]
+const MENU_CMD_PROFILE_BASE: u32 = 200;
+#[cfg(windows)]
+const MENU_CMD_DEVICE_BASE: u32 = 300;
+
+#[cfg(windows)]
+#[derive(Clone)]
+enum MenuRowKind {
+    SectionLabel(&'static str),
+    PowerToggle { enabled: bool },
+    Separator,
+    Device { idx: usize, name: String, active: bool },
+    Profile { slot: ProfileSlot, active: bool },
+    Action { label: &'static str, cmd: u32, danger: bool },
+}
+
+#[cfg(windows)]
+struct MenuRow {
+    kind: MenuRowKind,
+    top: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+impl MenuRow {
+    fn clickable(&self) -> bool {
+        !matches!(self.kind, MenuRowKind::SectionLabel(_) | MenuRowKind::Separator)
+    }
+
+    fn command(&self) -> Option<u32> {
+        match self.kind {
+            MenuRowKind::PowerToggle { .. } => Some(MENU_CMD_TOGGLE_POWER),
+            MenuRowKind::Device { idx, .. } => Some(MENU_CMD_DEVICE_BASE + idx as u32),
+            MenuRowKind::Profile { slot, .. } => Some(MENU_CMD_PROFILE_BASE + slot as u32),
+            MenuRowKind::Action { cmd, .. } => Some(cmd),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DarkMenuState {
+    owner: windows::Win32::Foundation::HWND,
+    rows: Vec<MenuRow>,
+    hovered: Option<usize>,
+    dpi_scale: f32,
+    width: i32,
+    height: i32,
+    tracking_mouse: bool,
+    screenshot_out: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn colorref(r: u8, g: u8, b: u8) -> u32 {
+    (b as u32) << 16 | (g as u32) << 8 | (r as u32)
+}
+
+#[cfg(windows)]
+unsafe fn show_dark_tray_menu(
+    owner: windows::Win32::Foundation::HWND,
+    anchor: windows::Win32::Foundation::POINT,
+    _device_name: String,
+    devices: Vec<(String, bool)>,
+    active_slot: ProfileSlot,
+    enabled: bool,
+) -> Option<windows::Win32::Foundation::HWND> {
+    create_dark_menu_window(owner, anchor, devices, active_slot, enabled, None)
+}
+
+/// Optional screenshot capture helper for visual QA of the custom dark tray menu (`--screenshot-tray-menu <path>`).
+#[cfg(windows)]
+pub fn capture_dark_menu_screenshot(out_png: &Path) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
+    let pt = POINT { x: 420, y: 560 };
+    let demo_devices = vec![
+        ("Headphones (soundcore Space Q45)".into(), true),
+        ("Speakers (Realtek(R) Audio)".into(), false),
+    ];
+    unsafe {
+        let Some(_hwnd) = create_dark_menu_window(
+            HWND::default(),
+            pt,
+            demo_devices,
+            ProfileSlot::Music,
+            true,
+            Some(out_png.to_path_buf()),
+        ) else {
+            anyhow::bail!("Failed to create dark tray menu window");
+        };
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe fn create_dark_menu_window(
+    owner: windows::Win32::Foundation::HWND,
+    anchor: windows::Win32::Foundation::POINT,
+    devices: Vec<(String, bool)>,
+    active_slot: ProfileSlot,
+    enabled: bool,
+    screenshot_out: Option<PathBuf>,
+) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+        GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, RoundRect,
+        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+        DT_SINGLELINE, DT_VCENTER, FF_SWISS, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+        ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, SetCursor, SW_SHOW,
+        WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    // Query system DPI cleanly using GDI LOGPIXELSY
+    let screen_dc = GetDC(None);
+    let dpi = if !screen_dc.is_invalid() {
+        let d = GetDeviceCaps(screen_dc, LOGPIXELSY).max(96);
+        ReleaseDC(None, screen_dc);
+        d
+    } else {
+        96
+    };
+    let s = |v: f32| -> i32 { (v * (dpi as f32 / 96.0)).round() as i32 };
+
+    let mut rows = Vec::new();
+    let mut y = s(8.0);
+    let push_row = |rows: &mut Vec<MenuRow>, y: &mut i32, kind: MenuRowKind, h: f32| {
+        let top = *y;
+        let bottom = top + s(h);
+        *y = bottom;
+        rows.push(MenuRow { kind, top, bottom });
+    };
+
+    push_row(&mut rows, &mut y, MenuRowKind::PowerToggle { enabled }, 36.0);
+    push_row(&mut rows, &mut y, MenuRowKind::Separator, 10.0);
+    push_row(&mut rows, &mut y, MenuRowKind::SectionLabel("OUTPUT"), 20.0);
+    for (idx, (name, active)) in devices.into_iter().enumerate() {
+        push_row(&mut rows, &mut y, MenuRowKind::Device { idx, name, active }, 29.0);
+    }
+    push_row(&mut rows, &mut y, MenuRowKind::Separator, 10.0);
+    push_row(&mut rows, &mut y, MenuRowKind::SectionLabel("PROFILE"), 20.0);
+    for slot in ProfileSlot::ALL {
+        push_row(
+            &mut rows,
+            &mut y,
+            MenuRowKind::Profile {
+                slot,
+                active: slot == active_slot,
+            },
+            28.0,
+        );
+    }
+    push_row(&mut rows, &mut y, MenuRowKind::Separator, 10.0);
+    push_row(
+        &mut rows,
+        &mut y,
+        MenuRowKind::Action {
+            label: "Open Tuner",
+            cmd: MENU_CMD_OPEN,
+            danger: false,
+        },
+        31.0,
+    );
+    push_row(
+        &mut rows,
+        &mut y,
+        MenuRowKind::Action {
+            label: "Quit Tuner",
+            cmd: MENU_CMD_QUIT,
+            danger: true,
+        },
+        31.0,
+    );
+    let width = s(262.0);
+    let height = y + s(8.0);
+
+    // Position right above/beside the tray click, clamped inside monitor work area
+    let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut wx, mut wy) = (anchor.x - width / 2, anchor.y - height - s(8.0));
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let wr = mi.rcWork;
+        let pad = s(8.0);
+        if wx + width > wr.right - pad {
+            wx = wr.right - pad - width;
+        }
+        if wx < wr.left + pad {
+            wx = wr.left + pad;
+        }
+        if wy < wr.top + pad {
+            wy = anchor.y + s(8.0);
+        }
+        if wy + height > wr.bottom - pad {
+            wy = wr.bottom - pad - height;
+        }
+    }
+
+    unsafe extern "system" fn menu_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DarkMenuState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && st.screenshot_out.is_none() {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            WM_KEYDOWN => {
+                if wparam.0 as u16 == VK_ESCAPE.0 {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSEMOVE => {
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.tracking_mouse = true;
+                }
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let next_hover = st
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.clickable() && py >= r.top && py < r.bottom)
+                    .map(|(i, _)| i);
+                if let Ok(cur) = LoadCursorW(
+                    None,
+                    if next_hover.is_some() { IDC_HAND } else { IDC_ARROW },
+                ) {
+                    SetCursor(cur);
+                }
+                if next_hover != st.hovered {
+                    st.hovered = next_hover;
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                st.tracking_mouse = false;
+                if st.hovered.is_some() {
+                    st.hovered = None;
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let cmd = st
+                    .rows
+                    .iter()
+                    .find(|r| r.clickable() && py >= r.top && py < r.bottom)
+                    .and_then(MenuRow::command);
+                let owner = st.owner;
+                let _ = DestroyWindow(hwnd);
+                if let Some(c) = cmd {
+                    if !owner.0.is_null() {
+                        let _ = PostMessageW(owner, WM_MENU_ACTION, WPARAM(c as usize), LPARAM(0));
                     }
                 }
                 return LRESULT(0);
             }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mem_dc = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, st.width, st.height);
+                let old_bmp = SelectObject(mem_dc, bmp);
+
+                let sc = |v: f32| -> i32 { (v * st.dpi_scale).round() as i32 };
+
+                // Obsidian surface fill (#141416)
+                let bg_brush = CreateSolidBrush(COLORREF(colorref(0x14, 0x14, 0x16)));
+                let full_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: st.width,
+                    bottom: st.height,
+                };
+                FillRect(mem_dc, &full_rect, bg_brush);
+                let _ = DeleteObject(bg_brush);
+
+                // Fonts (Segoe UI Variable Text / Segoe UI ClearType)
+                let make_font = |pt: f32, weight: i32| {
+                    let face = wide("Segoe UI");
+                    let mut lf = [0u16; 32];
+                    let n = face.len().min(32);
+                    lf[..n].copy_from_slice(&face[..n]);
+                    CreateFontW(
+                        -sc(pt),
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET.0 as u32,
+                        OUT_DEFAULT_PRECIS.0 as u32,
+                        CLIP_DEFAULT_PRECIS.0 as u32,
+                        CLEARTYPE_QUALITY.0 as u32,
+                        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                        PCWSTR(lf.as_ptr()),
+                    )
+                };
+                let font_regular = make_font(13.0, 400);
+                let font_medium = make_font(13.0, 600);
+                let font_small = make_font(11.5, 500);
+                let old_font = SelectObject(mem_dc, font_regular);
+                SetBkMode(mem_dc, TRANSPARENT);
+
+                let hover_brush = CreateSolidBrush(COLORREF(colorref(0x26, 0x26, 0x2A)));
+                let sep_brush = CreateSolidBrush(COLORREF(colorref(0x26, 0x26, 0x2C)));
+                let emerald_brush = CreateSolidBrush(COLORREF(colorref(0x58, 0xD6, 0x8D)));
+                let accent_brush = CreateSolidBrush(COLORREF(colorref(0x5B, 0xA8, 0xFF)));
+                let muted_brush = CreateSolidBrush(COLORREF(colorref(0x42, 0x42, 0x48)));
+                let knob_brush = CreateSolidBrush(COLORREF(colorref(0xF5, 0xF5, 0xF7)));
+                let null_pen = CreatePen(PS_SOLID, 0, COLORREF(colorref(0x26, 0x26, 0x2A)));
+                let old_pen = SelectObject(mem_dc, null_pen);
+
+                let draw_circle = |cx: i32, cy: i32, r: i32, brush: windows::Win32::Graphics::Gdi::HBRUSH, col: u32| {
+                    let pen = CreatePen(PS_SOLID, 1, COLORREF(col));
+                    let p0 = SelectObject(mem_dc, pen);
+                    let b0 = SelectObject(mem_dc, brush);
+                    let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+                    SelectObject(mem_dc, b0);
+                    SelectObject(mem_dc, p0);
+                    let _ = DeleteObject(pen);
+                };
+
+                for (i, row) in st.rows.iter().enumerate() {
+                    let is_hover = st.hovered == Some(i);
+                    if is_hover {
+                        let b0 = SelectObject(mem_dc, hover_brush);
+                        let _ = RoundRect(
+                            mem_dc,
+                            sc(8.0),
+                            row.top + sc(1.0),
+                            st.width - sc(8.0),
+                            row.bottom - sc(1.0),
+                            sc(10.0),
+                            sc(10.0),
+                        );
+                        SelectObject(mem_dc, b0);
+                    }
+
+                    let cy = (row.top + row.bottom) / 2;
+                    match &row.kind {
+                        MenuRowKind::SectionLabel(title) => {
+                            SelectObject(mem_dc, font_small);
+                            SetTextColor(mem_dc, COLORREF(colorref(0x6C, 0x6C, 0x74)));
+                            let mut r = RECT {
+                                left: sc(16.0),
+                                top: row.top,
+                                right: st.width - sc(16.0),
+                                bottom: row.bottom,
+                            };
+                            let mut txt: Vec<u16> = title.encode_utf16().collect();
+                            DrawTextW(mem_dc, &mut txt, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        }
+                        MenuRowKind::Device { name, active, .. } => {
+                            if *active {
+                                draw_circle(
+                                    sc(20.0),
+                                    cy,
+                                    sc(3.5),
+                                    emerald_brush,
+                                    colorref(0x58, 0xD6, 0x8D),
+                                );
+                            }
+                            SelectObject(mem_dc, if *active { font_medium } else { font_regular });
+                            SetTextColor(
+                                mem_dc,
+                                COLORREF(if *active || is_hover {
+                                    colorref(0xF5, 0xF5, 0xF7)
+                                } else {
+                                    colorref(0xB8, 0xB8, 0xC0)
+                                }),
+                            );
+                            let mut r = RECT {
+                                left: sc(34.0),
+                                top: row.top,
+                                right: st.width - sc(16.0),
+                                bottom: row.bottom,
+                            };
+                            let mut txt: Vec<u16> = name.encode_utf16().collect();
+                            DrawTextW(
+                                mem_dc,
+                                &mut txt,
+                                &mut r,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                            );
+                        }
+                        MenuRowKind::PowerToggle { enabled } => {
+                            SelectObject(mem_dc, font_medium);
+                            SetTextColor(mem_dc, COLORREF(colorref(0xF5, 0xF5, 0xF7)));
+                            let mut r = RECT {
+                                left: sc(16.0),
+                                top: row.top,
+                                right: st.width - sc(64.0),
+                                bottom: row.bottom,
+                            };
+                            let mut txt: Vec<u16> = if *enabled {
+                                "Audio Processing"
+                            } else {
+                                "Bypassed"
+                            }
+                            .encode_utf16()
+                            .collect();
+                            DrawTextW(
+                                mem_dc,
+                                &mut txt,
+                                &mut r,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                            );
+
+                            // Mini sleek pill toggle switch on right
+                            let tw = sc(32.0);
+                            let th = sc(18.0);
+                            let tx = st.width - sc(16.0) - tw;
+                            let ty = cy - th / 2;
+                            let (track_br, track_col) = if *enabled {
+                                (emerald_brush, colorref(0x58, 0xD6, 0x8D))
+                            } else {
+                                (muted_brush, colorref(0x42, 0x42, 0x48))
+                            };
+                            let p_tr = CreatePen(PS_SOLID, 1, COLORREF(track_col));
+                            let p0 = SelectObject(mem_dc, p_tr);
+                            let b0 = SelectObject(mem_dc, track_br);
+                            let _ = RoundRect(mem_dc, tx, ty, tx + tw, ty + th, th, th);
+                            SelectObject(mem_dc, b0);
+                            SelectObject(mem_dc, p0);
+                            let _ = DeleteObject(p_tr);
+
+                            let kr = sc(6.5);
+                            let kx = if *enabled {
+                                tx + tw - sc(9.0)
+                            } else {
+                                tx + sc(9.0)
+                            };
+                            draw_circle(kx, cy, kr, knob_brush, colorref(0xF5, 0xF5, 0xF7));
+                        }
+                        MenuRowKind::Separator => {
+                            let sep_r = RECT {
+                                left: sc(14.0),
+                                top: cy,
+                                right: st.width - sc(14.0),
+                                bottom: cy + 1,
+                            };
+                            FillRect(mem_dc, &sep_r, sep_brush);
+                        }
+                        MenuRowKind::Profile { slot, active } => {
+                            if *active {
+                                draw_circle(
+                                    sc(20.0),
+                                    cy,
+                                    sc(3.5),
+                                    accent_brush,
+                                    colorref(0x5B, 0xA8, 0xFF),
+                                );
+                            }
+                            SelectObject(mem_dc, if *active { font_medium } else { font_regular });
+                            SetTextColor(
+                                mem_dc,
+                                COLORREF(if *active || is_hover {
+                                    colorref(0xF5, 0xF5, 0xF7)
+                                } else {
+                                    colorref(0xB8, 0xB8, 0xC0)
+                                }),
+                            );
+                            let mut r = RECT {
+                                left: sc(34.0),
+                                top: row.top,
+                                right: st.width - sc(16.0),
+                                bottom: row.bottom,
+                            };
+                            let mut txt: Vec<u16> = slot.title().encode_utf16().collect();
+                            DrawTextW(
+                                mem_dc,
+                                &mut txt,
+                                &mut r,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                            );
+                        }
+                        MenuRowKind::Action { label, danger, .. } => {
+                            SelectObject(mem_dc, font_regular);
+                            let col = if *danger && is_hover {
+                                colorref(0xE8, 0x6A, 0x65)
+                            } else if *danger {
+                                colorref(0xC8, 0x8A, 0x88)
+                            } else {
+                                colorref(0xF5, 0xF5, 0xF7)
+                            };
+                            SetTextColor(mem_dc, COLORREF(col));
+                            let mut r = RECT {
+                                left: sc(16.0),
+                                top: row.top,
+                                right: st.width - sc(16.0),
+                                bottom: row.bottom,
+                            };
+                            let mut txt: Vec<u16> = label.encode_utf16().collect();
+                            DrawTextW(
+                                mem_dc,
+                                &mut txt,
+                                &mut r,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                            );
+                            if !*danger {
+                                SelectObject(mem_dc, font_small);
+                                SetTextColor(mem_dc, COLORREF(colorref(0x63, 0x63, 0x66)));
+                                let mut hint: Vec<u16> = "Click icon".encode_utf16().collect();
+                                DrawTextW(
+                                    mem_dc,
+                                    &mut hint,
+                                    &mut r,
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let _ = BitBlt(hdc, 0, 0, st.width, st.height, mem_dc, 0, 0, SRCCOPY);
+
+                // Optional screenshot save for visual QA
+                if let Some(out_path) = st.screenshot_out.take() {
+                    save_bitmap_to_png(mem_dc, bmp, st.width, st.height, &out_path);
+                    PostQuitMessage(0);
+                }
+
+                SelectObject(mem_dc, old_pen);
+                SelectObject(mem_dc, old_font);
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(null_pen);
+                let _ = DeleteObject(hover_brush);
+                let _ = DeleteObject(sep_brush);
+                let _ = DeleteObject(emerald_brush);
+                let _ = DeleteObject(accent_brush);
+                let _ = DeleteObject(muted_brush);
+                let _ = DeleteObject(knob_brush);
+                let _ = DeleteObject(font_regular);
+                let _ = DeleteObject(font_medium);
+                let _ = DeleteObject(font_small);
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = Box::from_raw(ptr);
+                return LRESULT(0);
+            }
+            _ => {}
         }
+
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    let state = Arc::new(Mutex::new(TrayState {
-        hotkeys_enabled: hotkeys_initial,
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let cls = wide(MENU_WINDOW_CLASS);
+    let wc = WNDCLASSW {
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(menu_wnd_proc),
+        hInstance: hinst.into(),
+        lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
-    }));
-    let hwnd_slot = Arc::new(AtomicIsize::new(0));
+    };
+    RegisterClassW(&wc);
 
-    let state_bg = state.clone();
-    let hwnd_bg = hwnd_slot.clone();
-    let repaint_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        PCWSTR(cls.as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        wx,
+        wy,
+        width,
+        height,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
 
-    let _ = std::thread::Builder::new()
-        .name("tuner-tray".into())
-        .spawn(move || unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = wide("TunerTrayMessageWindow");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wnd_proc),
-                hInstance: hinst.into(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
+    // Native Windows 11 rounded corners + dark border + drop shadow via DWM!
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    let dark_val: u32 = 1;
+    let round_val: u32 = DWMWCP_ROUND;
+    let border_val: u32 = colorref(0x2A, 0x2A, 0x30);
+    DwmSetWindowAttribute(
+        hwnd.0 as isize,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark_val as *const u32 as *const core::ffi::c_void,
+        4,
+    );
+    DwmSetWindowAttribute(
+        hwnd.0 as isize,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &round_val as *const u32 as *const core::ffi::c_void,
+        4,
+    );
+    DwmSetWindowAttribute(
+        hwnd.0 as isize,
+        DWMWA_BORDER_COLOR,
+        &border_val as *const u32 as *const core::ffi::c_void,
+        4,
+    );
 
-            let Ok(hwnd) = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(wide("TunerTray").as_ptr()),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                None,
-                hinst,
-                None,
-            ) else {
-                return;
-            };
+    let state = Box::new(DarkMenuState {
+        owner,
+        rows,
+        hovered: if screenshot_out.is_some() { Some(4) } else { None },
+        dpi_scale: dpi as f32 / 96.0,
+        width,
+        height,
+        tracking_mouse: false,
+        screenshot_out,
+    });
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
-            let icon_active = create_tray_hicon(true);
-            let icon_bypassed = create_tray_hicon(false);
-            let ctx = Box::new(TrayCtx {
-                tx,
-                state: state_bg,
-                repaint: repaint_arc,
-                icon_active,
-                icon_bypassed,
-                cleaned_up: std::sync::atomic::AtomicBool::new(false),
-            });
-            let ctx_ptr = Box::into_raw(ctx);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-            hwnd_bg.store(hwnd.0 as isize, Ordering::Release);
-
-            // Register global shortcuts only when not running automated headless screenshots
-            if hotkeys_initial && std::env::var_os("TUNER_FRAME").is_none() {
-                sync_hotkeys(hwnd, true);
-            }
-
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                uCallbackMessage: WM_TRAY_ICON,
-                hIcon: icon_active,
-                ..Default::default()
-            };
-            set_tooltip(&mut nid, "Tuner - Audio Engine");
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        });
-
-    TrayHandle {
-        state,
-        hwnd: hwnd_slot,
-    }
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    Some(hwnd)
 }
 
-#[cfg(not(windows))]
-pub fn spawn_tray(
-    _tx: mpsc::Sender<TrayAction>,
-    _hotkeys_initial: bool,
-    _repaint: impl Fn() + Send + Sync + 'static,
-) -> TrayHandle {
-    TrayHandle {
-        state: Arc::new(Mutex::new(TrayState::default())),
+#[cfg(windows)]
+unsafe fn save_bitmap_to_png(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    w: i32,
+    h: i32,
+    out_path: &Path,
+) {
+    use windows::Win32::Graphics::Gdi::{
+        GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    GetDIBits(
+        hdc,
+        bmp,
+        0,
+        h as u32,
+        Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
     }
+    let _ = image::save_buffer(out_path, &bgra, w as u32, h as u32, image::ColorType::Rgba8);
 }
