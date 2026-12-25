@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const IPC_MAGIC: u32 = 0x5455_4E52; // "TUNR"
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 pub const MAX_DEVICE_SLOTS: usize = 32;
 pub const HRIR_PATH_CAP: usize = 260;
 
@@ -59,10 +59,17 @@ pub struct DspParamsPod {
     pub parametric_enabled: u8,
     pub parametric_count: u8,
     pub small_speaker_boost: u8,
+    pub loudness_compensation: u8,
+    pub crossfeed_enabled: u8,
+    pub _pad1: [u8; 2],
     pub graphic_bands: [f32; 10],
     pub surround_intensity: f32,
     pub surround_room_size: f32,
     pub small_speaker_amount: f32,
+    pub loudness_amount: f32,
+    pub crossfeed_amount: f32,
+    /// Live Windows master volume scalar (0.0..=1.0) for ISO 226 Fletcher-Munson compensation.
+    pub endpoint_volume: f32,
     pub volume_leveler_amount: f32,
     pub dialogue_amount: f32,
     pub preamp_db: f32,
@@ -82,7 +89,13 @@ impl Default for DspParamsPod {
 
 impl DspParamsPod {
     pub fn from_device(dev: &DeviceConfig) -> Self {
-        Self::from_profile(dev.enabled, dev.active_slot, dev.active_profile(), dev)
+        Self::from_device_with_volume(dev, 0.50)
+    }
+
+    pub fn from_device_with_volume(dev: &DeviceConfig, endpoint_volume: f32) -> Self {
+        let mut pod = Self::from_profile(dev.enabled, dev.active_slot, dev.active_profile(), dev);
+        pod.endpoint_volume = endpoint_volume.clamp(0.05, 1.0);
+        pod
     }
 
     pub fn from_profile(
@@ -108,20 +121,16 @@ impl DspParamsPod {
             };
         }
 
-        // Resolve HRIR path:
-        // - "__analytic__" -> explicitly force built-in analytic HRTF (no external HRIR)
-        // - concrete path -> use that exact 14-channel HeSuVi HRIR .wav
-        // - "" (Auto) -> automatically choose performance (atmos-) vs cinema (atmos) HRIR when available
-        let resolved_hrir = if profile.hrir_path == crate::profile::HRIR_ANALYTIC_SENTINEL {
-            ""
-        } else if !profile.hrir_path.is_empty() {
-            profile.hrir_path.as_str()
-        } else if slot == ProfileSlot::Game && profile.performance_mode && !device.auto_hrir_performance.is_empty() {
-            device.auto_hrir_performance.as_str()
-        } else if !device.auto_hrir_cinema.is_empty() {
-            device.auto_hrir_cinema.as_str()
+        // Resolve spatial model:
+        // - "" or "__ku100__" -> Baked-in studio-measured Neumann KU100 (SADIE II D1) 14-ch HRIR
+        // - "__kemar__" -> Baked-in studio-measured KEMAR (SADIE II D2) 14-ch HRIR
+        // - "__analytic__" -> Zero-latency mathematical HRTF
+        // - concrete path -> External 14-channel HeSuVi .wav HRIR
+        let _ = device;
+        let resolved_hrir = if profile.hrir_path.is_empty() {
+            crate::profile::HRIR_KU100_SENTINEL
         } else {
-            ""
+            profile.hrir_path.as_str()
         };
         let mut hrir_bytes = [0u8; HRIR_PATH_CAP];
         let raw = resolved_hrir.as_bytes();
@@ -141,10 +150,16 @@ impl DspParamsPod {
             parametric_enabled: u8::from(device.parametric_enabled),
             parametric_count: count as u8,
             small_speaker_boost: u8::from(profile.small_speaker_boost),
+            loudness_compensation: u8::from(profile.loudness_compensation),
+            crossfeed_enabled: u8::from(profile.crossfeed_enabled),
+            _pad1: [0; 2],
             graphic_bands: profile.graphic_bands,
             surround_intensity: profile.surround_intensity,
             surround_room_size: profile.surround_room_size,
             small_speaker_amount: profile.small_speaker_amount,
+            loudness_amount: profile.loudness_amount,
+            crossfeed_amount: profile.crossfeed_amount,
+            endpoint_volume: 0.50,
             volume_leveler_amount: profile.volume_leveler_amount,
             dialogue_amount: profile.dialogue_amount,
             preamp_db: (profile.preamp_db

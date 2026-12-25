@@ -961,9 +961,118 @@ impl AtmosBinauralRenderer {
         // 6. Transparent 4x Oversampled Intersample True-Peak Mastering Limiter (-1.0 dBTP)
         let mut pair = [
             if fl.is_finite() { fl } else { 0.0 },
-            if fr.is_finite() { fr } else { 0.0 },
+            if fr.is_finite() { fl } else { 0.0 },
         ];
+        pair[1] = if fr.is_finite() { fr } else { 0.0 };
         self.limiter.process_interleaved(&mut pair, 2, true);
         (pair[0], pair[1])
+    }
+}
+
+#[cfg(test)]
+mod generator {
+    use super::*;
+
+    /// Reproducible studio HRIR generator: extracts exact ITU-R BS.775 7.1 virtual speaker positions
+    /// from SADIE II D1 (Neumann KU100) and SADIE II D2 (KEMAR) into 14-channel HeSuVi-layout
+    /// 48 kHz IEEE-float WAV files (~14.4 KB each) for zero-external-file system-wide APO convolution.
+    #[test]
+    #[ignore]
+    fn generate_baked_studio_hrirs() {
+        // ITU-R BS.775 7.1 speaker positions in Tuner DAMF coordinates (x: -1 L..+1 R, y: +1 F..-1 B, z: 0)
+        // Order: 0=L (-30°), 1=R (+30°), 2=C (0°), 3=SL (-90°), 4=SR (+90°), 5=RL (-135°), 6=RR (+135°)
+        let positions: [(f64, f64, f64); 7] = [
+            (-0.5, 0.866_025_4, 0.0),          // L  (-30°)
+            (0.5, 0.866_025_4, 0.0),           // R  (+30°)
+            (0.0, 1.0, 0.0),                   // C  (0°)
+            (-1.0, 0.0, 0.0),                  // SL (-90°)
+            (1.0, 0.0, 0.0),                   // SR (+90°)
+            (-0.707_106_78, -0.707_106_78, 0.0), // RL (-135°)
+            (0.707_106_78, -0.707_106_78, 0.0),  // RR (+135°)
+        ];
+        // Exact HeSuVi 14-channel layout mapping: (left_ear_ch, right_ear_ch) per speaker
+        const HESUVI_MAP: [(usize, usize); 7] = [
+            (0, 1),   // L
+            (8, 7),   // R
+            (6, 13),  // C
+            (2, 3),   // SL
+            (10, 9),  // SR
+            (4, 5),   // RL
+            (12, 11), // RR
+        ];
+
+        let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("dsp");
+        for (builtin, filename) in [
+            (BuiltinHrtf::SadieD1Ku100, "ku100_71_48k.wav"),
+            (BuiltinHrtf::SadieD2Kemar, "kemar_71_48k.wav"),
+        ] {
+            let loaded = load_builtin_hrir_f32(builtin).expect("load builtin HRTF");
+            let bank = ListenerOrientationHrirBank::new(Arc::new(loaded.bank));
+            let mut ch_taps: Vec<Vec<f32>> = vec![Vec::new(); 14];
+            let mut max_len = 0usize;
+
+            for (spk, &(x, y, z)) in positions.iter().enumerate() {
+                let res = bank
+                    .resolve(CartesianPosition::new(x, y, z))
+                    .expect("resolve 7.1 speaker HRIR");
+                let l: Vec<f32> = res.pair.left_taps().iter().map(|&v| v as f32).collect();
+                let r: Vec<f32> = res.pair.right_taps().iter().map(|&v| v as f32).collect();
+                max_len = max_len.max(l.len()).max(r.len());
+                let (ch_l, ch_r) = HESUVI_MAP[spk];
+                ch_taps[ch_l] = l;
+                ch_taps[ch_r] = r;
+            }
+            for ch in &mut ch_taps {
+                ch.resize(max_len, 0.0);
+            }
+
+            // Normalize diffuse stereo loudness so L+R+C+SL+SR+RL+RR stereo-upmixed playback matches dry 0 dB!
+            // Compute average total energy across L & R ipsilateral + contralateral front-left speaker (DC-10kHz proxy)
+            let front_l_energy: f64 = ch_taps[0].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+                + ch_taps[1].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            let front_r_energy: f64 = ch_taps[7].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+                + ch_taps[8].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            let avg_rms = (0.5 * (front_l_energy + front_r_energy)).sqrt().max(1e-6);
+            // Target speaker pair RMS = 0.72 so stereo-upmixed 7.1 matches 0 dB dry loudness cleanly
+            let scale = (0.72 / avg_rms) as f32;
+            for ch in &mut ch_taps {
+                for s in ch.iter_mut() {
+                    *s *= scale;
+                }
+            }
+
+            // Write standard 14-channel 48 kHz 32-bit IEEE float RIFF WAVE
+            let data_bytes = (max_len * 14 * 4) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE_FLOAT
+            wav.extend_from_slice(&14u16.to_le_bytes());
+            wav.extend_from_slice(&48000u32.to_le_bytes());
+            wav.extend_from_slice(&(48000u32 * 14 * 4).to_le_bytes());
+            wav.extend_from_slice(&(14u16 * 4).to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for f in 0..max_len {
+                for ch in 0..14 {
+                    wav.extend_from_slice(&ch_taps[ch][f].to_le_bytes());
+                }
+            }
+
+            let out_path = out_dir.join(filename);
+            std::fs::write(&out_path, &wav).expect("write baked HRIR wav");
+            println!(
+                "Generated {} ({} bytes, {} taps/ch, avg_rms={:.4}, scale={:.4})",
+                out_path.display(),
+                wav.len(),
+                max_len,
+                avg_rms,
+                scale
+            );
+        }
     }
 }

@@ -44,24 +44,36 @@ pub fn show_devices_page(
         .filter(|d| !d.is_hands_free && !d.apo_attached)
         .count();
 
-    // One-click automatic engine setup & attachment for ALL connected/paired outputs
+    // One-click automatic engine setup / update & attachment for ALL connected/paired outputs
     if !engine.is_ready() {
         card(ui, Margin::symmetric(24.0, 20.0), |ui| {
             let max_text_w = (ui.available_width() - 208.0).max(200.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_max_width(max_text_w);
-                    ui.label(RichText::new("Enable system-wide audio engine").font(medium(15.0)).color(IVORY));
+                    let heading = if engine.dll_outdated {
+                        "Audio engine update ready"
+                    } else {
+                        "Enable system-wide audio engine"
+                    };
+                    let desc = if engine.dll_outdated {
+                        "A newer native Tuner DSP engine (baked Neumann KU100 & KEMAR HRIRs, Hadamard FDN room, 3-band leveler, and Fletcher-Munson loudness) is ready to install."
+                    } else {
+                        "Installs Tuner's native Windows APO inside audiodg.exe and automatically equips all connected and paired speakers and headphones in one step."
+                    };
+                    ui.label(RichText::new(heading).font(medium(15.0)).color(IVORY));
                     ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Installs Tuner's native Windows APO inside audiodg.exe and automatically equips all connected and paired speakers and headphones in one step.")
-                            .font(body(13.0))
-                            .color(SECONDARY),
-                    );
+                    ui.label(RichText::new(desc).font(body(13.0)).color(SECONDARY));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(!setup_busy, |ui| {
-                        let lbl = if setup_busy { "Enabling engine..." } else { "Enable on all outputs" };
+                        let lbl = if setup_busy {
+                            "Updating engine..."
+                        } else if engine.dll_outdated {
+                            "Update audio engine"
+                        } else {
+                            "Enable on all outputs"
+                        };
                         if accent_button(ui, lbl).clicked() {
                             actions.push(DevicePageAction::InstallEngine);
                         }

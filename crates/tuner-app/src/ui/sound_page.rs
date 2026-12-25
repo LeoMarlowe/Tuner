@@ -16,6 +16,7 @@ pub fn show_sound_page(
     ui: &mut Ui,
     device: &mut DeviceConfig,
     device_subtitle: &str,
+    endpoint_volume: f32,
     telemetry: &ApoTelemetryPod,
     hrirs: &[HrirEntry],
     stage_view: &mut StageView,
@@ -109,6 +110,7 @@ pub fn show_sound_page(
         active_slot,
         device.active_profile_mut(),
         dev_peq.as_deref(),
+        endpoint_volume,
         enabled,
         telemetry,
         stage_view,
@@ -234,19 +236,19 @@ pub fn show_sound_page(
                 }
                 ui.add_space(12.0);
 
-                // Spatial HRIR engine selector (Auto Atmos HRIR, explicit Built-in Analytic HRTF, or any discovered HeSuVi 14ch WAV!)
+                // Spatial HRIR engine selector (Built-in studio Neumann KU100 & KEMAR baked natively + Analytic + optional HeSuVi WAVs)
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Spatial model").font(medium(13.0)).color(SECONDARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ku100 = tuner_core::profile::HRIR_KU100_SENTINEL;
+                        let kemar = tuner_core::profile::HRIR_KEMAR_SENTINEL;
                         let analytic = tuner_core::profile::HRIR_ANALYTIC_SENTINEL;
-                        let selected_label = if profile.hrir_path.is_empty() {
-                            if hrirs.is_empty() {
-                                "Auto (Built-in HRTF)".to_string()
-                            } else {
-                                "Auto (Dolby Atmos HRIR)".to_string()
-                            }
+                        let selected_label = if profile.hrir_path.is_empty() || profile.hrir_path == ku100 {
+                            "Neumann KU100 (Studio)".to_string()
+                        } else if profile.hrir_path == kemar {
+                            "KEMAR (Studio Head)".to_string()
                         } else if profile.hrir_path == analytic {
-                            "Built-in Binaural HRTF".to_string()
+                            "Analytic HRTF (Zero-Latency)".to_string()
                         } else {
                             std::path::Path::new(&profile.hrir_path)
                                 .file_stem()
@@ -255,48 +257,94 @@ pub fn show_sound_page(
                                 .unwrap_or_else(|| "Custom HRIR".into())
                         };
                         egui::ComboBox::from_id_salt("hrir-model-combo")
-                            .width(216.0)
+                            .width(224.0)
                             .selected_text(RichText::new(selected_label).font(body(13.0)).color(IVORY))
                             .show_ui(ui, |ui| {
-                                let auto_lbl = if hrirs.is_empty() {
-                                    "Auto (Built-in HRTF)"
-                                } else {
-                                    "Auto (Atmos / Atmos- Performance)"
-                                };
                                 if ui
-                                    .selectable_label(profile.hrir_path.is_empty(), auto_lbl)
+                                    .selectable_label(
+                                        profile.hrir_path.is_empty() || profile.hrir_path == ku100,
+                                        "Neumann KU100 (Studio Reference)",
+                                    )
                                     .clicked()
                                 {
                                     profile.hrir_path.clear();
                                     *changed = true;
                                 }
                                 if ui
-                                    .selectable_label(profile.hrir_path == analytic, "Built-in Binaural HRTF (Zero-Latency)")
+                                    .selectable_label(
+                                        profile.hrir_path == kemar,
+                                        "KEMAR (MIT Studio Head)",
+                                    )
+                                    .clicked()
+                                {
+                                    profile.hrir_path = kemar.to_string();
+                                    *changed = true;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        profile.hrir_path == analytic,
+                                        "Analytic HRTF (Zero-Latency)",
+                                    )
                                     .clicked()
                                 {
                                     profile.hrir_path = analytic.to_string();
                                     *changed = true;
                                 }
-                                for entry in hrirs {
-                                    let p_str = entry.path.to_string_lossy().to_string();
-                                    let label = format!("{} — {}", entry.name, entry.description);
-                                    let short = if label.len() > 46 {
-                                        format!("{}…", &label[..45])
-                                    } else {
-                                        label
-                                    };
-                                    if ui
-                                        .selectable_label(profile.hrir_path == p_str, short)
-                                        .on_hover_text(&entry.description)
-                                        .clicked()
-                                    {
-                                        profile.hrir_path = p_str;
-                                        *changed = true;
+                                if !hrirs.is_empty() {
+                                    ui.separator();
+                                    for entry in hrirs {
+                                        let p_str = entry.path.to_string_lossy().to_string();
+                                        let label = format!("{} — {}", entry.name, entry.description);
+                                        let short = if label.len() > 46 {
+                                            format!("{}…", &label[..45])
+                                        } else {
+                                            label
+                                        };
+                                        if ui
+                                            .selectable_label(profile.hrir_path == p_str, short)
+                                            .on_hover_text(&entry.description)
+                                            .clicked()
+                                        {
+                                            profile.hrir_path = p_str;
+                                            *changed = true;
+                                        }
                                     }
                                 }
                             });
                     });
                 });
+            }
+
+            // Natural Audiophile Headphone Crossfeed (shown cleanly when Surround Virtualizer & Small Speaker Boost are off)
+            if !profile.surround_virtualizer && !profile.small_speaker_boost {
+                ui.add_space(14.0);
+                if toggle_row(
+                    ui,
+                    "Natural crossfeed",
+                    "Studio-monitor front-of-head stereo imaging for headphones — zero reverb",
+                    &mut profile.crossfeed_enabled,
+                    ACCENT,
+                ) {
+                    *changed = true;
+                }
+                if profile.crossfeed_enabled {
+                    ui.add_space(8.0);
+                    let mut cf_pct = profile.crossfeed_amount * 100.0;
+                    let cf_txt = format!("{}%", cf_pct.round() as i32);
+                    if sleek_slider(
+                        ui,
+                        "cf-amt",
+                        &mut cf_pct,
+                        10.0..=100.0,
+                        "Crossfeed depth",
+                        cf_txt,
+                        ACCENT,
+                        enabled && profile.crossfeed_enabled,
+                    ) {
+                        profile.crossfeed_amount = cf_pct / 100.0;
+                        *changed = true;
+                    }
+                }
             }
 
             ui.add_space(16.0);
@@ -338,31 +386,64 @@ pub fn show_sound_page(
         let draw_right = |ui: &mut Ui, profile: &mut tuner_core::profile::AudioProfile, changed: &mut bool, reset_clicked: &mut bool| {
             section_heading(ui, "Dynamics & output");
 
-            // Volume Leveler
+            // 3-Band Multiband Volume Leveler
             if toggle_row(
                 ui,
                 "Volume leveler",
-                "Keeps whispers audible and tames loud spikes without pumping silence",
+                "3-band multiband leveling keeps dialogue clear without bass pumping",
                 &mut profile.volume_leveler,
                 ACCENT,
             ) {
                 *changed = true;
             }
-            ui.add_space(6.0);
-            let mut vl_pct = profile.volume_leveler_amount * 100.0;
-            let vl_txt = format!("{}%", vl_pct.round() as i32);
-            if sleek_slider(
+            if profile.volume_leveler {
+                ui.add_space(6.0);
+                let mut vl_pct = profile.volume_leveler_amount * 100.0;
+                let vl_txt = format!("{}%", vl_pct.round() as i32);
+                if sleek_slider(
+                    ui,
+                    "vl-amt",
+                    &mut vl_pct,
+                    0.0..=100.0,
+                    "Leveling strength",
+                    vl_txt,
+                    ACCENT,
+                    enabled && profile.volume_leveler,
+                ) {
+                    profile.volume_leveler_amount = vl_pct / 100.0;
+                    *changed = true;
+                }
+            }
+            ui.add_space(12.0);
+
+            // ISO 226 Fletcher-Munson Dynamic Loudness
+            if toggle_row(
                 ui,
-                "vl-amt",
-                &mut vl_pct,
-                0.0..=100.0,
-                "Leveling strength",
-                vl_txt,
+                "Dynamic loudness",
+                "Restores natural sub-bass and sparkle at lower Windows listening volumes",
+                &mut profile.loudness_compensation,
                 ACCENT,
-                enabled && profile.volume_leveler,
             ) {
-                profile.volume_leveler_amount = vl_pct / 100.0;
                 *changed = true;
+            }
+            if profile.loudness_compensation {
+                ui.add_space(6.0);
+                let mut ld_pct = profile.loudness_amount * 100.0;
+                let vol_pct = (endpoint_volume * 100.0).round() as i32;
+                let ld_txt = format!("{}% · Vol {}%", ld_pct.round() as i32, vol_pct);
+                if sleek_slider(
+                    ui,
+                    "loudness-amt",
+                    &mut ld_pct,
+                    10.0..=100.0,
+                    "ISO 226 depth",
+                    ld_txt,
+                    ACCENT,
+                    enabled && profile.loudness_compensation,
+                ) {
+                    profile.loudness_amount = ld_pct / 100.0;
+                    *changed = true;
+                }
             }
             ui.add_space(12.0);
 
@@ -376,21 +457,23 @@ pub fn show_sound_page(
             ) {
                 *changed = true;
             }
-            ui.add_space(6.0);
-            let mut dlg_pct = profile.dialogue_amount * 100.0;
-            let dlg_txt = format!("{}%", dlg_pct.round() as i32);
-            if sleek_slider(
-                ui,
-                "dlg-amt",
-                &mut dlg_pct,
-                0.0..=100.0,
-                "Vocal presence",
-                dlg_txt,
-                ACCENT,
-                enabled && profile.dialogue_enhancer,
-            ) {
-                profile.dialogue_amount = dlg_pct / 100.0;
-                *changed = true;
+            if profile.dialogue_enhancer {
+                ui.add_space(6.0);
+                let mut dlg_pct = profile.dialogue_amount * 100.0;
+                let dlg_txt = format!("{}%", dlg_pct.round() as i32);
+                if sleek_slider(
+                    ui,
+                    "dlg-amt",
+                    &mut dlg_pct,
+                    0.0..=100.0,
+                    "Vocal presence",
+                    dlg_txt,
+                    ACCENT,
+                    enabled && profile.dialogue_enhancer,
+                ) {
+                    profile.dialogue_amount = dlg_pct / 100.0;
+                    *changed = true;
+                }
             }
             ui.add_space(14.0);
 

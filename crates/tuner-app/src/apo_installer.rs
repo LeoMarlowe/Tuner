@@ -16,13 +16,14 @@ const AUDIO_SIGNALPROCESSINGMODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF2
 #[derive(Clone, Debug, Default)]
 pub struct EngineStatus {
     pub dll_installed: bool,
+    pub dll_outdated: bool,
     pub com_registered: bool,
     pub protected_dg_disabled: bool,
 }
 
 impl EngineStatus {
     pub fn is_ready(&self) -> bool {
-        self.dll_installed && self.com_registered && self.protected_dg_disabled
+        self.dll_installed && !self.dll_outdated && self.com_registered && self.protected_dg_disabled
     }
 }
 
@@ -68,6 +69,25 @@ pub fn inspect_engine_status() -> EngineStatus {
 
     let dll_path = installed_apo_dll_path();
     let dll_installed = dll_path.is_file();
+    let dll_outdated = if dll_installed {
+        if let Some(src) = find_source_apo_dll() {
+            if src != dll_path {
+                match (std::fs::metadata(&src), std::fs::metadata(&dll_path)) {
+                    (Ok(ms), Ok(md)) => {
+                        ms.len() != md.len()
+                            || ms.modified().ok() > md.modified().ok()
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     let com_registered = unsafe {
         let mut hkey = HKEY::default();
@@ -114,6 +134,7 @@ pub fn inspect_engine_status() -> EngineStatus {
 
     EngineStatus {
         dll_installed,
+        dll_outdated,
         com_registered,
         protected_dg_disabled,
     }

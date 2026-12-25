@@ -250,6 +250,52 @@ pub fn enumerate_playback_devices() -> Vec<AudioDeviceInfo> {
     Vec::new()
 }
 
+/// Read the live Windows master volume scalar (`0.0..=1.0`) for an audio endpoint
+/// so ISO 226 Fletcher-Munson equal-loudness compensation adapts seamlessly to volume keys & earcup wheels.
+#[cfg(windows)]
+pub fn get_endpoint_master_volume(endpoint_id: &str) -> f32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return 0.5;
+        };
+        let dev = if !endpoint_id.is_empty() {
+            let wid = wide(endpoint_id);
+            enumerator
+                .GetDevice(PCWSTR(wid.as_ptr()))
+                .ok()
+                .or_else(|| enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok())
+        } else {
+            enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()
+        };
+        let Some(dev) = dev else {
+            return 0.5;
+        };
+        if let Ok(ep_vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            if let Ok(scalar) = ep_vol.GetMasterVolumeLevelScalar() {
+                if scalar.is_finite() {
+                    return scalar.clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    0.5
+}
+
+#[cfg(not(windows))]
+pub fn get_endpoint_master_volume(_endpoint_id: &str) -> f32 {
+    0.5
+}
+
 /// Switch the live Windows default audio playback endpoint (Console + Multimedia + Communications)
 /// directly from inside Tuner with zero admin rights, via Windows Core Audio `IPolicyConfigVista`
 /// (supported on Windows Vista through Windows 11 24H2+) with fallback to `IPolicyConfig`.

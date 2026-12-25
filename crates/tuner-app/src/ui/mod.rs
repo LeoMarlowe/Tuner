@@ -19,8 +19,8 @@ use crate::apo_installer::{
 };
 use crate::atmos_player::AtmosPlayer;
 use crate::audio_devices::{
-    enumerate_playback_devices, set_default_playback_device, spawn_device_watcher,
-    AudioDeviceInfo, DeviceEvent,
+    enumerate_playback_devices, get_endpoint_master_volume, set_default_playback_device,
+    spawn_device_watcher, AudioDeviceInfo, DeviceEvent,
 };
 use crate::audition::AuditionBench;
 use crate::chrome;
@@ -108,6 +108,8 @@ pub struct TunerApp {
     dirty_since: Option<Instant>,
     config_mtime: Option<std::time::SystemTime>,
     last_config_poll: Instant,
+    endpoint_volume: f32,
+    last_volume_poll: Instant,
     allow_close: bool,
     hidden_to_tray: bool,
     last_telemetry: ApoTelemetryPod,
@@ -179,10 +181,11 @@ impl TunerApp {
         let updater = Updater::new(&data_dir, move || ctx_upd.request_repaint());
 
         let autostart_actual = is_autostart_enabled();
+        let endpoint_volume = get_endpoint_master_volume(&selected_device_id);
         let initial_params = store
             .devices
             .get(&selected_device_id)
-            .map(DspParamsPod::from_device)
+            .map(|d| DspParamsPod::from_device_with_volume(d, endpoint_volume))
             .unwrap_or_default();
 
         let initial_hrir = default_atmos.clone();
@@ -211,6 +214,8 @@ impl TunerApp {
             dirty_since: None,
             config_mtime,
             last_config_poll: Instant::now(),
+            endpoint_volume,
+            last_volume_poll: Instant::now(),
             allow_close: false,
             hidden_to_tray: false,
             last_telemetry: ApoTelemetryPod::default(),
@@ -294,17 +299,22 @@ impl TunerApp {
     fn publish_all_devices_to_ipc(&self) {
         if let Some(ref shm) = self.shm {
             for cfg in self.store.devices.values() {
-                let pod = DspParamsPod::from_device(cfg);
+                let vol = if cfg.endpoint_id.eq_ignore_ascii_case(&self.selected_device_id) {
+                    self.endpoint_volume
+                } else {
+                    0.50
+                };
+                let pod = DspParamsPod::from_device_with_volume(cfg, vol);
                 shm.publish_device(&cfg.endpoint_id, &pod);
             }
             if let Some(active) = self.active_device() {
-                let pod = DspParamsPod::from_device(active);
+                let pod = DspParamsPod::from_device_with_volume(active, self.endpoint_volume);
                 shm.publish_default(&active.endpoint_id, &pod);
                 self.audition.update_params(pod);
                 self.atmos_player.update_dsp_params(pod);
             }
         } else if let Some(active) = self.active_device() {
-            let pod = DspParamsPod::from_device(active);
+            let pod = DspParamsPod::from_device_with_volume(active, self.endpoint_volume);
             self.audition.update_params(pod);
             self.atmos_player.update_dsp_params(pod);
         }
@@ -312,7 +322,7 @@ impl TunerApp {
 
     fn publish_active_device(&mut self) {
         if let Some(active) = self.active_device() {
-            let pod = DspParamsPod::from_device(active);
+            let pod = DspParamsPod::from_device_with_volume(active, self.endpoint_volume);
             if let Some(ref shm) = self.shm {
                 shm.publish_device(&active.endpoint_id, &pod);
                 shm.publish_default(&active.endpoint_id, &pod);
@@ -498,6 +508,24 @@ impl TunerApp {
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+
+        // Track live Windows master volume for ISO 226 Fletcher-Munson Dynamic Loudness
+        if self.last_volume_poll.elapsed() >= Duration::from_millis(400) {
+            self.last_volume_poll = Instant::now();
+            let vol = get_endpoint_master_volume(&self.selected_device_id);
+            if (vol - self.endpoint_volume).abs() > 0.01 {
+                self.endpoint_volume = vol;
+                if let Some(active) = self.active_device() {
+                    let pod = DspParamsPod::from_device_with_volume(active, vol);
+                    if let Some(ref shm) = self.shm {
+                        shm.publish_device(&active.endpoint_id, &pod);
+                        shm.publish_default(&active.endpoint_id, &pod);
+                    }
+                    self.audition.update_params(pod);
+                    self.atmos_player.update_dsp_params(pod);
+                }
+            }
         }
 
         // Sync changes made from the dark tray menu or global hotkeys while GUI is open
@@ -1035,6 +1063,8 @@ impl TunerApp {
 
             let (status_txt, status_col) = if self.setup_rx.is_some() {
                 ("Enabling engine...", ACCENT)
+            } else if self.engine.dll_outdated {
+                ("Update audio engine", AMBER)
             } else if apo_live {
                 ("Engine processing live", EMERALD)
             } else if atmos_live {
@@ -1273,11 +1303,13 @@ impl TunerApp {
         let orbit = self.audition.orbit_angle();
         let mut stage_view = self.stage_view;
 
+        let vol = self.endpoint_volume;
         let dev = self.active_device_mut();
         let ev = show_sound_page(
             ui,
             dev,
             &subtitle,
+            vol,
             &telemetry,
             &hrirs,
             &mut stage_view,

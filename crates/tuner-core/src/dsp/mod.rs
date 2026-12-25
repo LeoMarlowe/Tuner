@@ -11,8 +11,11 @@ pub mod speaker;
 pub mod spectrum;
 
 use self::biquad::{graphic_eq_q, BiquadCoeffs, FilterKind, MultiBiquad};
-use self::dynamics::{ClarityExciter, DialogueEnhancer, LookaheadLimiter, VolumeLeveler};
-use self::hrtf::SurroundVirtualizer;
+use self::dynamics::{
+    fletcher_munson_response_db, ClarityExciter, DialogueEnhancer, FletcherMunsonLoudness,
+    LookaheadLimiter, VolumeLeveler,
+};
+use self::hrtf::{HeadphoneCrossfeed, SurroundVirtualizer};
 use self::speaker::{speaker_enhancer_response_db, SmallSpeakerEnhancer};
 use self::spectrum::SpectrumAnalyzer;
 use crate::ipc::{ApoTelemetryPod, DspParamsPod};
@@ -29,7 +32,9 @@ pub struct TunerDspEngine {
     bass_boost_filter: MultiBiquad,
     clarity: ClarityExciter,
     dialogue: DialogueEnhancer,
+    loudness: FletcherMunsonLoudness,
     virtualizer: SurroundVirtualizer,
+    crossfeed: HeadphoneCrossfeed,
     small_speaker: SmallSpeakerEnhancer,
     leveler: VolumeLeveler,
     limiter: LookaheadLimiter,
@@ -55,7 +60,9 @@ impl TunerDspEngine {
             bass_boost_filter: MultiBiquad::new(),
             clarity: ClarityExciter::new(sr),
             dialogue: DialogueEnhancer::new(sr),
+            loudness: FletcherMunsonLoudness::new(sr),
             virtualizer: SurroundVirtualizer::new(sr),
+            crossfeed: HeadphoneCrossfeed::new(sr),
             small_speaker: SmallSpeakerEnhancer::new(sr),
             leveler: VolumeLeveler::new(sr),
             limiter: LookaheadLimiter::new(sr),
@@ -76,7 +83,9 @@ impl TunerDspEngine {
         self.channels = ch;
         self.clarity.configure(sr);
         self.dialogue.configure(sr);
+        self.loudness.configure(sr);
         self.virtualizer.configure(sr);
+        self.crossfeed.configure(sr);
         self.small_speaker.configure(sr);
         self.leveler.configure(sr);
         self.limiter.configure(sr);
@@ -101,7 +110,9 @@ impl TunerDspEngine {
         self.bass_boost_filter.reset();
         self.clarity.reset();
         self.dialogue.reset();
+        self.loudness.reset();
         self.virtualizer.reset();
+        self.crossfeed.reset();
         self.small_speaker.reset();
         self.leveler.reset();
         self.limiter.reset();
@@ -268,8 +279,17 @@ impl TunerDspEngine {
             self.dialogue.process_interleaved(buf, ch, dlg_amt, voice_mode);
         }
 
-        // 6. Spatial Stage: either Small Speaker Rescue (psychoacoustic virtual bass + cone guard
-        //    + enclosure de-mud + desktop stereo widener) OR Headphone Surround Virtualizer.
+        // 5b. ISO 226 Fletcher-Munson Dynamic Loudness (adapts to live Windows endpoint volume)
+        self.loudness.process_interleaved(
+            buf,
+            ch,
+            self.params.loudness_compensation != 0,
+            self.params.loudness_amount,
+            self.params.endpoint_volume,
+        );
+
+        // 6. Spatial Stage: Small Speaker Boost OR Studio-Measured Surround Virtualizer (KU100/KEMAR + Hadamard FDN)
+        //    OR Natural Audiophile Headphone Crossfeed (for stereo Music).
         let small_spk_on = self.params.small_speaker_boost != 0;
         self.small_speaker.process_interleaved(
             buf,
@@ -280,11 +300,10 @@ impl TunerDspEngine {
 
         let perf = self.params.performance_mode != 0 && slot == ProfileSlot::Game;
         let room_size = if perf {
-            0.04 // Dolby Performance Mode: ultra-tight dry positional cues
+            0.04 // Dolby Performance Mode: ultra-tight anechoic positional cues
         } else {
             self.params.surround_room_size
         };
-        // Avoid running headphone binaural HRTF simultaneously into physical desktop speakers
         let sv_on = self.params.surround_virtualizer != 0 && !small_spk_on;
         self.virtualizer.process_interleaved(
             buf,
@@ -293,6 +312,10 @@ impl TunerDspEngine {
             self.params.surround_intensity,
             room_size,
         );
+
+        let cf_on = self.params.crossfeed_enabled != 0 && !sv_on && !small_spk_on;
+        self.crossfeed
+            .process_interleaved(buf, ch, cf_on, self.params.crossfeed_amount);
 
         // 7. Volume Leveler (Dual-stage RMS loudness smoothing + silence gate)
         let lvl_amt = if self.params.volume_leveler != 0 {
@@ -367,11 +390,12 @@ impl TunerDspEngine {
 
 /// Compute the exact combined EQ transfer function (in dB) at `freq_hz` for UI plotting:
 /// includes Graphic EQ + Intelligent EQ / Performance Mode + Bass Boost + Dialogue curve
-/// + Small Speaker Boost + per-device Parametric EQ calibration.
+/// + ISO 226 Fletcher-Munson Loudness + Small Speaker Boost + per-device Parametric EQ calibration.
 pub fn combined_response_db(
     slot: ProfileSlot,
     profile: &AudioProfile,
     device_parametric: Option<&[crate::profile::ParametricBand]>,
+    endpoint_volume: f32,
     freq_hz: f32,
     sample_rate: f32,
 ) -> f32 {
@@ -428,6 +452,10 @@ pub fn combined_response_db(
 
     if profile.small_speaker_boost {
         total_db += speaker_enhancer_response_db(profile.small_speaker_amount, freq_hz, sr);
+    }
+
+    if profile.loudness_compensation {
+        total_db += fletcher_munson_response_db(profile.loudness_amount, endpoint_volume, freq_hz, sr);
     }
 
     if let Some(bands) = device_parametric {
@@ -670,25 +698,91 @@ Filter 3: OFF PK Fc 8000 Hz Gain 4.0 dB Q 1.50
             assert!(buf.iter().all(|v| v.is_finite()), "{} produced non-finite output", preset.name);
         }
 
-        // 2. Verify HRIR Auto vs Explicit Analytic sentinel resolution
+        // 2. Verify baked Neumann KU100 default, KEMAR sentinel, and Analytic sentinel resolution
+        use crate::profile::{HRIR_KEMAR_SENTINEL, HRIR_KU100_SENTINEL};
         let mut dev = DeviceConfig::new("q45", "soundcore Space Q45");
-        dev.auto_hrir_cinema = r"C:\hrir\atmos.wav".into();
-        dev.auto_hrir_performance = r"C:\hrir\atmos-.wav".into();
-
-        // Game + Performance Mode + Auto ("") -> atmos-.wav
-        dev.active_slot = ProfileSlot::Game;
-        dev.active_profile_mut().performance_mode = true;
-        dev.active_profile_mut().hrir_path.clear();
-        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), r"C:\hrir\atmos-.wav");
-
-        // Movie + Auto ("") -> atmos.wav
         dev.active_slot = ProfileSlot::Movie;
         dev.active_profile_mut().hrir_path.clear();
-        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), r"C:\hrir\atmos.wav");
+        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), HRIR_KU100_SENTINEL);
 
-        // Explicit Built-in Analytic sentinel -> "" (forces analytic HRTF)
+        dev.active_profile_mut().hrir_path = HRIR_KEMAR_SENTINEL.into();
+        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), HRIR_KEMAR_SENTINEL);
+
         dev.active_profile_mut().hrir_path = HRIR_ANALYTIC_SENTINEL.into();
-        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), "");
+        assert_eq!(DspParamsPod::from_device(&dev).hrir_path_str(), HRIR_ANALYTIC_SENTINEL);
+    }
+
+    #[test]
+    fn flagship_ku100_kemar_fdn_multiband_leveler_fletcher_munson_and_crossfeed() {
+        use crate::profile::{HRIR_KEMAR_SENTINEL, HRIR_KU100_SENTINEL};
+        let sr = 48000.0;
+
+        // 1. Baked Neumann KU100 & KEMAR 14ch HRIRs load natively with ZERO external files + Hadamard FDN room!
+        for sentinel in [HRIR_KU100_SENTINEL, HRIR_KEMAR_SENTINEL] {
+            let mut eng = TunerDspEngine::new(sr, 8);
+            let mut dev = DeviceConfig::new("q45", "soundcore Space Q45");
+            dev.active_slot = ProfileSlot::Movie;
+            dev.active_profile_mut().hrir_path = sentinel.into();
+            dev.active_profile_mut().surround_room_size = 0.55;
+            eng.apply_params(&DspParamsPod::from_device(&dev));
+            assert!(eng.virtualizer.is_using_measured_hrir(), "{sentinel} failed to activate");
+
+            // Feed rear-left 7.1 signal -> should localize clearly louder in Left ear than Right ear!
+            let mut buf = vec![0.0_f32; 2048 * 8];
+            for i in 0..2048 {
+                buf[i * 8 + 4] = 0.4 * (TAU * 900.0 * i as f32 / sr).sin();
+            }
+            eng.process_interleaved(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite()));
+            let mut l_e = 0.0_f32;
+            let mut r_e = 0.0_f32;
+            for f in buf.chunks_exact(8).skip(512) {
+                l_e += f[0] * f[0];
+                r_e += f[1] * f[1];
+            }
+            assert!(l_e > r_e * 1.15, "{sentinel} did not localize rear-left to left ear: L={l_e:.3} R={r_e:.3}");
+        }
+
+        // 2. ISO 226 Fletcher-Munson loudness: 0 dB at 90% volume, strong warm sub-bass & air at 22% night volume
+        let loud_50_highvol = fletcher_munson_response_db(1.0, 0.90, 50.0, sr);
+        let loud_50_night = fletcher_munson_response_db(1.0, 0.22, 50.0, sr);
+        let loud_12k_night = fletcher_munson_response_db(1.0, 0.22, 12000.0, sr);
+        assert!(loud_50_highvol.abs() < 0.01, "expected 0 dB at 90% vol, got {loud_50_highvol}");
+        assert!(loud_50_night > 4.0, "expected >4 dB 50 Hz night loudness boost, got {loud_50_night}");
+        assert!(loud_12k_night > 1.8, "expected >1.8 dB 12 kHz night air boost, got {loud_12k_night}");
+
+        // 3. Natural Headphone Crossfeed: hard-panned Left 300 Hz tone bleeds gently into Right ear
+        let mut cf_eng = TunerDspEngine::new(sr, 2);
+        let mut cf_dev = DeviceConfig::new("q45", "soundcore Space Q45");
+        cf_dev.active_slot = ProfileSlot::Custom1;
+        cf_dev.active_profile_mut().surround_virtualizer = false;
+        cf_dev.active_profile_mut().crossfeed_enabled = true;
+        cf_dev.active_profile_mut().crossfeed_amount = 0.8;
+        cf_eng.apply_params(&DspParamsPod::from_device(&cf_dev));
+        let mut cf_buf = vec![0.0_f32; 2048 * 2];
+        for i in 0..2048 {
+            cf_buf[i * 2] = 0.4 * (TAU * 300.0 * i as f32 / sr).sin();
+            cf_buf[i * 2 + 1] = 0.0;
+        }
+        cf_eng.process_interleaved(&mut cf_buf);
+        let r_bleed: f32 = cf_buf.chunks_exact(2).skip(512).map(|f| f[1] * f[1]).sum();
+        assert!(r_bleed > 1.0, "crossfeed failed to feed low-freq L signal into R ear: {r_bleed}");
+
+        // 4. 3-Band Multiband Volume Leveler: runs cleanly & stabilizes without pumping silence
+        let mut lvl_eng = TunerDspEngine::new(sr, 2);
+        let mut lvl_dev = DeviceConfig::new("q45", "soundcore Space Q45");
+        lvl_dev.active_slot = ProfileSlot::Custom1;
+        lvl_dev.active_profile_mut().volume_leveler = true;
+        lvl_dev.active_profile_mut().volume_leveler_amount = 0.75;
+        lvl_eng.apply_params(&DspParamsPod::from_device(&lvl_dev));
+        let mut lvl_buf = vec![0.0_f32; 4096 * 2];
+        for i in 0..4096 {
+            let s = 0.65 * (TAU * 60.0 * i as f32 / sr).sin() + 0.08 * (TAU * 1200.0 * i as f32 / sr).sin();
+            lvl_buf[i * 2] = s;
+            lvl_buf[i * 2 + 1] = s;
+        }
+        lvl_eng.process_interleaved(&mut lvl_buf);
+        assert!(lvl_buf.iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub fn show_acoustic_stage(
     slot: ProfileSlot,
     profile: &mut AudioProfile,
     device_parametric: Option<&[tuner_core::profile::ParametricBand]>,
+    endpoint_volume: f32,
     device_enabled: bool,
     telemetry: &ApoTelemetryPod,
     stage_view: &mut StageView,
@@ -168,7 +169,7 @@ pub fn show_acoustic_stage(
 
         match *stage_view {
             StageView::Equalizer => {
-                if paint_eq_canvas(ui, slot, profile, device_parametric, device_enabled, eq_editable, telemetry, sr) {
+                if paint_eq_canvas(ui, slot, profile, device_parametric, endpoint_volume, device_enabled, eq_editable, telemetry, sr) {
                     out.changed = true;
                 }
                 ui.add_space(16.0);
@@ -198,6 +199,7 @@ fn paint_eq_canvas(
     slot: ProfileSlot,
     profile: &mut AudioProfile,
     device_parametric: Option<&[tuner_core::profile::ParametricBand]>,
+    endpoint_volume: f32,
     device_enabled: bool,
     eq_editable: bool,
     telemetry: &ApoTelemetryPod,
@@ -281,6 +283,7 @@ fn paint_eq_canvas(
     graphic_only_profile.bass_boost_db = 0.0;
     graphic_only_profile.parametric_enabled = false;
     graphic_only_profile.small_speaker_boost = false;
+    graphic_only_profile.loudness_compensation = false;
     let g_slot = ProfileSlot::Custom1;
 
     for i in 0..samples {
@@ -288,12 +291,14 @@ fn paint_eq_canvas(
         let freq = (MIN_FREQ.ln() + t * (MAX_FREQ.ln() - MIN_FREQ.ln())).exp();
         let x = plot.left() + t * plot.width();
         let total_db = if device_enabled {
-            combined_response_db(slot, profile, device_parametric, freq, sr).clamp(MIN_DB, MAX_DB)
+            combined_response_db(slot, profile, device_parametric, endpoint_volume, freq, sr)
+                .clamp(MIN_DB, MAX_DB)
         } else {
             0.0
         };
         let graphic_db = if device_enabled && eq_editable {
-            combined_response_db(g_slot, &graphic_only_profile, None, freq, sr).clamp(MIN_DB, MAX_DB)
+            combined_response_db(g_slot, &graphic_only_profile, None, 1.0, freq, sr)
+                .clamp(MIN_DB, MAX_DB)
         } else {
             total_db
         };
@@ -334,7 +339,7 @@ fn paint_eq_canvas(
             if eq_editable {
                 profile.graphic_bands[i]
             } else {
-                combined_response_db(slot, profile, None, freq, sr).clamp(-12.0, 12.0)
+                combined_response_db(slot, profile, None, endpoint_volume, freq, sr).clamp(-12.0, 12.0)
             },
             plot,
         );

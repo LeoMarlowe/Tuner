@@ -293,8 +293,8 @@ unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessa
 #[cfg(windows)]
 pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
     use crate::audio_devices::{
-        enumerate_playback_devices, set_default_playback_device, spawn_device_watcher,
-        AudioDeviceInfo, DeviceEvent,
+        enumerate_playback_devices, get_endpoint_master_volume, set_default_playback_device,
+        spawn_device_watcher, AudioDeviceInfo, DeviceEvent,
     };
     use std::sync::mpsc;
     use windows::core::PCWSTR;
@@ -312,9 +312,9 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
     // Single tray daemon instance guard
@@ -337,6 +337,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         default_atmos_dry: String,
         active_endpoint_id: String,
         active_device_name: String,
+        endpoint_volume: f32,
         dev_rx: mpsc::Receiver<DeviceEvent>,
         icon_active: windows::Win32::UI::WindowsAndMessaging::HICON,
         icon_bypassed: windows::Win32::UI::WindowsAndMessaging::HICON,
@@ -389,6 +390,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                 self.store.ensure_device("default", "Default Output");
             }
             self.devices = devices;
+            self.endpoint_volume = get_endpoint_master_volume(&self.active_endpoint_id);
 
             self.publish_ipc();
             unsafe {
@@ -437,10 +439,21 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
             }
             if let Some(ref shm) = self.shm {
                 for cfg in self.store.devices.values() {
-                    shm.publish_device(&cfg.endpoint_id, &DspParamsPod::from_device(cfg));
+                    let vol = if cfg.endpoint_id.eq_ignore_ascii_case(&self.active_endpoint_id) {
+                        self.endpoint_volume
+                    } else {
+                        0.50
+                    };
+                    shm.publish_device(
+                        &cfg.endpoint_id,
+                        &DspParamsPod::from_device_with_volume(cfg, vol),
+                    );
                 }
                 if let Some(active) = self.store.devices.get(&self.active_endpoint_id) {
-                    shm.publish_default(&active.endpoint_id, &DspParamsPod::from_device(active));
+                    shm.publish_default(
+                        &active.endpoint_id,
+                        &DspParamsPod::from_device_with_volume(active, self.endpoint_volume),
+                    );
                 }
             }
         }
@@ -508,6 +521,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                 return;
             }
             self.cleaned_up = true;
+            let _ = KillTimer(hwnd, 1);
             if let Some(mh) = self.menu_hwnd.take() {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(mh);
             }
@@ -554,6 +568,17 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         let ctx = &mut *ptr;
 
         match msg {
+            WM_TIMER => {
+                // Keep ISO 226 Fletcher-Munson loudness synced to Windows master volume even while tray'd
+                if !ctx.active_endpoint_id.is_empty() {
+                    let vol = get_endpoint_master_volume(&ctx.active_endpoint_id);
+                    if (vol - ctx.endpoint_volume).abs() > 0.01 {
+                        ctx.endpoint_volume = vol;
+                        ctx.publish_ipc();
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
                 if id == HOTKEY_TOGGLE_POWER {
@@ -705,6 +730,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
             default_atmos_dry,
             active_endpoint_id: String::new(),
             active_device_name: "Default Output".into(),
+            endpoint_volume: 0.50,
             dev_rx,
             icon_active,
             icon_bypassed,
@@ -728,6 +754,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         (*ctx_ptr).sync_from_disk_and_devices(hwnd);
+        let _ = SetTimer(hwnd, 1, 1000, None);
         trim_working_set();
 
         let mut msg = MSG::default();

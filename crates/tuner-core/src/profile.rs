@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_PARAMETRIC_BANDS: usize = 16;
 
-/// Sentinel stored in `AudioProfile::hrir_path` to explicitly force the built-in analytic HRTF
-/// instead of auto-selecting a discovered HeSuVi HRIR (`""` = Auto).
+/// Built-in spatial model sentinels stored in `AudioProfile::hrir_path`.
+/// Empty string `""` defaults directly to the baked studio-measured Neumann KU100 HRIR!
+pub const HRIR_KU100_SENTINEL: &str = "__ku100__";
+pub const HRIR_KEMAR_SENTINEL: &str = "__kemar__";
 pub const HRIR_ANALYTIC_SENTINEL: &str = "__analytic__";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,6 +147,14 @@ fn default_small_speaker_amount() -> f32 {
     0.85
 }
 
+fn default_loudness_amount() -> f32 {
+    0.65
+}
+
+fn default_crossfeed_amount() -> f32 {
+    0.35
+}
+
 /// Complete settings for a single Dolby Access / Equalizer profile slot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioProfile {
@@ -159,14 +169,27 @@ pub struct AudioProfile {
     pub surround_intensity: f32,
     /// 0.0..=1.0 (0 = dry Performance Mode, 0.55 = Cinema dome)
     pub surround_room_size: f32,
-    /// Optional 14-channel HeSuVi HRIR `.wav` path (empty = built-in analytic HRTF).
+    /// Spatial model selector (`""` / `"__ku100__"` = Baked Neumann KU100, `"__kemar__"` = Baked KEMAR,
+    /// `"__analytic__"` = Zero-latency Analytic HRTF, or custom 14-channel HeSuVi `.wav` path).
     pub hrir_path: String,
+    /// Natural Meier/Bauer acoustic headphone crossfeed for stereo music (when Surround Virtualizer is off).
+    #[serde(default)]
+    pub crossfeed_enabled: bool,
+    /// 0.0..=1.0 crossfeed strength.
+    #[serde(default = "default_crossfeed_amount")]
+    pub crossfeed_amount: f32,
     /// Psychoacoustic boost for cheap/compact PC speakers (excursion guard + virtual harmonic bass + box de-mud + stereo widener).
     #[serde(default)]
     pub small_speaker_boost: bool,
     /// 0.0..=1.0 enhancement strength for Small Speaker Boost.
     #[serde(default = "default_small_speaker_amount")]
     pub small_speaker_amount: f32,
+    /// ISO 226 Fletcher-Munson equal-loudness compensation adapting automatically to live Windows volume.
+    #[serde(default)]
+    pub loudness_compensation: bool,
+    /// 0.0..=1.0 loudness compensation depth.
+    #[serde(default = "default_loudness_amount")]
+    pub loudness_amount: f32,
     pub volume_leveler: bool,
     /// 0.0..=1.0
     pub volume_leveler_amount: f32,
@@ -200,8 +223,12 @@ impl AudioProfile {
             surround_intensity: 0.72,
             surround_room_size: 0.30,
             hrir_path: String::new(),
+            crossfeed_enabled: false,
+            crossfeed_amount: 0.35,
             small_speaker_boost: false,
             small_speaker_amount: 0.85,
+            loudness_compensation: false,
+            loudness_amount: 0.65,
             volume_leveler: false,
             volume_leveler_amount: 0.45,
             dialogue_enhancer: false,
@@ -242,11 +269,13 @@ impl AudioProfile {
                 base.graphic_bands = [2.5, 2.0, 0.5, -0.5, 0.0, 0.5, 1.5, 1.5, 2.0, 1.5];
             }
             ProfileSlot::Music => {
-                // Dolby Access Music: faithful audiophile timbre, subtle stage, no dynamic crushing
+                // Dolby Access Music: faithful audiophile timbre + natural nearfield studio-monitor crossfeed
                 base.intelligent_eq = IntelligentEqMode::Detailed;
                 base.surround_virtualizer = false;
                 base.surround_intensity = 0.35;
                 base.surround_room_size = 0.14;
+                base.crossfeed_enabled = true;
+                base.crossfeed_amount = 0.35;
                 base.volume_leveler = false;
                 base.volume_leveler_amount = 0.25;
                 base.dialogue_enhancer = false;
@@ -294,6 +323,7 @@ impl AudioProfile {
         self.graphic_bands = [0.0; 10];
         self.graphic_eq_enabled = true;
         self.surround_virtualizer = false;
+        self.crossfeed_enabled = false;
         self.small_speaker_boost = true;
         self.small_speaker_amount = 0.85;
         self.volume_leveler = true;
@@ -765,7 +795,7 @@ pub struct HeadphonePreset {
 pub const HEADPHONE_PRESETS: &[HeadphonePreset] = &[
     HeadphonePreset {
         name: "Soundcore Space Q45 (ANC On - Harman)",
-        subtitle: "Measured AutoEQ Harman Over-Ear 2018 correction — tames mid-bass bloom and opens vocal/Atmos clarity",
+        subtitle: "oratory1990 GRAS measured Harman Over-Ear 2018 correction — tames mid-bass bloom and opens vocal/Atmos clarity",
         autoeq_txt: "\
 Preamp: -5.5 dB
 Filter 1: ON LSC Fc 105 Hz Gain -6.2 dB Q 0.70
@@ -778,6 +808,38 @@ Filter 7: ON PK Fc 3333 Hz Gain 5.7 dB Q 3.43
 Filter 8: ON PK Fc 5597 Hz Gain -1.6 dB Q 5.88
 Filter 9: ON PK Fc 8062 Hz Gain 3.6 dB Q 2.99
 Filter 10: ON HSC Fc 10000 Hz Gain -3.6 dB Q 0.70",
+    },
+    HeadphonePreset {
+        name: "Soundcore Space Q45 (ANC On - B&K 5128 Studio)",
+        subtitle: "RTINGS Bruel & Kjaer 5128 high-precision ear-simulator reference — ultra-smooth 5 kHz sibilance control and vivid vocals",
+        autoeq_txt: "\
+Preamp: -6.6 dB
+Filter 1: ON LSC Fc 105 Hz Gain -2.3 dB Q 0.70
+Filter 2: ON PK Fc 61 Hz Gain 1.7 dB Q 2.24
+Filter 3: ON PK Fc 116 Hz Gain -2.1 dB Q 1.89
+Filter 4: ON PK Fc 217 Hz Gain 1.3 dB Q 2.19
+Filter 5: ON PK Fc 429 Hz Gain 7.1 dB Q 0.80
+Filter 6: ON PK Fc 998 Hz Gain -4.9 dB Q 0.26
+Filter 7: ON PK Fc 3309 Hz Gain 11.7 dB Q 1.67
+Filter 8: ON PK Fc 5161 Hz Gain -7.2 dB Q 1.49
+Filter 9: ON PK Fc 5915 Hz Gain -1.7 dB Q 6.00
+Filter 10: ON HSC Fc 10000 Hz Gain 1.6 dB Q 0.70",
+    },
+    HeadphonePreset {
+        name: "Soundcore Space Q45 (ANC Off / Wired - Harman)",
+        subtitle: "oratory1990 measured passive/ANC-off correction — tames strong 155 Hz resonance and restores 2.9 kHz vocal presence",
+        autoeq_txt: "\
+Preamp: -6.6 dB
+Filter 1: ON LSC Fc 105 Hz Gain -3.7 dB Q 0.70
+Filter 2: ON PK Fc 36 Hz Gain -0.7 dB Q 1.89
+Filter 3: ON PK Fc 79 Hz Gain 1.8 dB Q 2.42
+Filter 4: ON PK Fc 115 Hz Gain -1.5 dB Q 3.74
+Filter 5: ON PK Fc 155 Hz Gain -8.4 dB Q 1.10
+Filter 6: ON PK Fc 1118 Hz Gain -5.2 dB Q 2.14
+Filter 7: ON PK Fc 2891 Hz Gain 6.8 dB Q 1.00
+Filter 8: ON PK Fc 5945 Hz Gain -2.3 dB Q 5.06
+Filter 9: ON PK Fc 8930 Hz Gain 4.7 dB Q 2.30
+Filter 10: ON HSC Fc 10000 Hz Gain 0.8 dB Q 0.70",
     },
     HeadphonePreset {
         name: "Soundcore Space Q45 (Warm Cinema & Spatial)",
