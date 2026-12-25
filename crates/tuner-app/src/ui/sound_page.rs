@@ -8,6 +8,7 @@ use tuner_core::profile::{DeviceConfig, HrirEntry, IntelligentEqMode, ProfileSlo
 
 pub struct SoundPageEvents {
     pub changed: bool,
+    pub save_immediately: bool,
     pub toggle_audition: bool,
     pub toast: Option<String>,
 }
@@ -25,6 +26,7 @@ pub fn show_sound_page(
 ) -> SoundPageEvents {
     let mut ev = SoundPageEvents {
         changed: false,
+        save_immediately: false,
         toggle_audition: false,
         toast: None,
     };
@@ -36,6 +38,7 @@ pub fn show_sound_page(
             if switch(ui, &mut on, EMERALD).changed() {
                 device.enabled = on;
                 ev.changed = true;
+                ev.save_immediately = true;
                 ev.toast = Some(if on {
                     format!("Audio processing enabled for {}", device.display_name)
                 } else {
@@ -92,6 +95,7 @@ pub fn show_sound_page(
         if resp.clicked() && !selected {
             device.active_slot = slot;
             ev.changed = true;
+            ev.save_immediately = true;
         }
     }
 
@@ -124,6 +128,7 @@ pub fn show_sound_page(
         ev.toggle_audition = true;
     }
     if stage_out.reset_eq {
+        ev.save_immediately = true;
         ev.toast = Some("Equalizer bands flattened".into());
     }
 
@@ -140,7 +145,10 @@ pub fn show_sound_page(
         let profile = device.active_profile_mut();
         let perf_locked = active_slot == ProfileSlot::Game && profile.performance_mode;
 
-        let draw_left = |ui: &mut Ui, profile: &mut tuner_core::profile::AudioProfile, changed: &mut bool| {
+        let draw_left = |ui: &mut Ui,
+                         profile: &mut tuner_core::profile::AudioProfile,
+                         changed: &mut bool,
+                         save_now: &mut bool| {
             section_heading(ui, "Spatial & mode");
 
             // Game Performance Mode toggle (Dolby Access signature feature)
@@ -153,6 +161,7 @@ pub fn show_sound_page(
                     AMBER,
                 ) {
                     *changed = true;
+                    *save_now = true;
                 }
                 ui.add_space(14.0);
             }
@@ -177,6 +186,7 @@ pub fn show_sound_page(
                     enabled && !perf_locked,
                 ) {
                     *changed = true;
+                    *save_now = true;
                 }
                 ui.add_space(16.0);
             }
@@ -193,6 +203,7 @@ pub fn show_sound_page(
                     profile.small_speaker_boost = false;
                 }
                 *changed = true;
+                *save_now = true;
             }
 
             if profile.surround_virtualizer {
@@ -269,6 +280,7 @@ pub fn show_sound_page(
                                 {
                                     profile.hrir_path.clear();
                                     *changed = true;
+                                    *save_now = true;
                                 }
                                 if ui
                                     .selectable_label(
@@ -279,6 +291,7 @@ pub fn show_sound_page(
                                 {
                                     profile.hrir_path = kemar.to_string();
                                     *changed = true;
+                                    *save_now = true;
                                 }
                                 if ui
                                     .selectable_label(
@@ -289,6 +302,7 @@ pub fn show_sound_page(
                                 {
                                     profile.hrir_path = analytic.to_string();
                                     *changed = true;
+                                    *save_now = true;
                                 }
                                 if !hrirs.is_empty() {
                                     ui.separator();
@@ -307,6 +321,7 @@ pub fn show_sound_page(
                                         {
                                             profile.hrir_path = p_str;
                                             *changed = true;
+                                            *save_now = true;
                                         }
                                     }
                                 }
@@ -326,6 +341,7 @@ pub fn show_sound_page(
                     ACCENT,
                 ) {
                     *changed = true;
+                    *save_now = true;
                 }
                 if profile.crossfeed_enabled {
                     ui.add_space(8.0);
@@ -361,6 +377,7 @@ pub fn show_sound_page(
                     profile.apply_budget_speaker_preset(active_slot);
                 }
                 *changed = true;
+                *save_now = true;
             }
             if profile.small_speaker_boost {
                 ui.add_space(8.0);
@@ -383,7 +400,11 @@ pub fn show_sound_page(
             }
         };
 
-        let draw_right = |ui: &mut Ui, profile: &mut tuner_core::profile::AudioProfile, changed: &mut bool, reset_clicked: &mut bool| {
+        let draw_right = |ui: &mut Ui,
+                          profile: &mut tuner_core::profile::AudioProfile,
+                          changed: &mut bool,
+                          save_now: &mut bool,
+                          reset_clicked: &mut bool| {
             section_heading(ui, "Dynamics & output");
 
             // 3-Band Multiband Volume Leveler
@@ -395,6 +416,7 @@ pub fn show_sound_page(
                 ACCENT,
             ) {
                 *changed = true;
+                *save_now = true;
             }
             if profile.volume_leveler {
                 ui.add_space(6.0);
@@ -425,6 +447,7 @@ pub fn show_sound_page(
                 ACCENT,
             ) {
                 *changed = true;
+                *save_now = true;
             }
             if profile.loudness_compensation {
                 ui.add_space(6.0);
@@ -456,6 +479,7 @@ pub fn show_sound_page(
                 ACCENT,
             ) {
                 *changed = true;
+                *save_now = true;
             }
             if profile.dialogue_enhancer {
                 ui.add_space(6.0);
@@ -554,6 +578,7 @@ pub fn show_sound_page(
             ui.horizontal(|ui| {
                 if switch(ui, &mut profile.limiter_enabled, EMERALD).changed() {
                     *changed = true;
+                    *save_now = true;
                 }
                 ui.add_space(6.0);
                 ui.label(
@@ -573,24 +598,37 @@ pub fn show_sound_page(
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    draw_left(ui, profile, &mut ev.changed);
+                    draw_left(ui, profile, &mut ev.changed, &mut ev.save_immediately);
                 });
                 ui.add_space(gap - ui.spacing().item_spacing.x);
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    draw_right(ui, profile, &mut ev.changed, &mut reset_profile_clicked);
+                    draw_right(
+                        ui,
+                        profile,
+                        &mut ev.changed,
+                        &mut ev.save_immediately,
+                        &mut reset_profile_clicked,
+                    );
                 });
             });
         } else {
-            draw_left(ui, profile, &mut ev.changed);
+            draw_left(ui, profile, &mut ev.changed, &mut ev.save_immediately);
             ui.add_space(24.0);
-            draw_right(ui, profile, &mut ev.changed, &mut reset_profile_clicked);
+            draw_right(
+                ui,
+                profile,
+                &mut ev.changed,
+                &mut ev.save_immediately,
+                &mut reset_profile_clicked,
+            );
         }
     });
 
     if reset_profile_clicked {
         device.reset_active_profile();
         ev.changed = true;
+        ev.save_immediately = true;
         ev.toast = Some(format!("Reset {} to factory tuning", device.active_slot.title()));
     }
 

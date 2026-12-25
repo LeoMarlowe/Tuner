@@ -502,34 +502,199 @@ impl Default for TunerStore {
 }
 
 impl TunerStore {
-    pub fn load(path: &Path) -> Self {
-        let mut store: Self = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
-        };
-        for dev in store.devices.values_mut() {
-            dev.migrate_legacy_parametric();
+    /// Normalize a Windows MMDevice endpoint ID for case-insensitive map storage.
+    pub fn normalize_device_key(endpoint_id: &str) -> String {
+        endpoint_id.trim().to_ascii_lowercase()
+    }
+
+    /// Parse `config.json` with Windows sharing-violation retries and `.bak` recovery.
+    /// Returns `Ok(None)` only if neither the primary file nor backup exists yet (first run),
+    /// and `Err(...)` on transient I/O or parse errors so live reloads NEVER wipe saved profiles to `Game`.
+    pub fn try_load(path: &Path) -> anyhow::Result<Option<Self>> {
+        let bak = path.with_extension("json.bak");
+        if !path.exists() && !bak.exists() {
+            return Ok(None);
         }
-        store
+
+        let read_with_retry = |p: &Path| -> std::io::Result<String> {
+            let mut last_err = None;
+            for attempt in 0..8 {
+                match std::fs::read_to_string(p) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 7 {
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "failed to read config")
+            }))
+        };
+
+        let parsed = if path.exists() {
+            match read_with_retry(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| serde_json::from_str::<Self>(&text).map_err(anyhow::Error::from))
+            {
+                Ok(store) => Ok(store),
+                Err(primary_err) => {
+                    if bak.exists() {
+                        read_with_retry(&bak)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|text| {
+                                serde_json::from_str::<Self>(&text).map_err(anyhow::Error::from)
+                            })
+                            .or(Err(primary_err))
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+            }
+        } else {
+            read_with_retry(&bak)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| serde_json::from_str::<Self>(&text).map_err(anyhow::Error::from))
+        };
+
+        let mut store = parsed?;
+        store.normalize_loaded();
+        Ok(Some(store))
+    }
+
+    fn normalize_loaded(&mut self) {
+        let mut normalized = BTreeMap::new();
+        for (raw_key, mut dev) in std::mem::take(&mut self.devices) {
+            dev.migrate_legacy_parametric();
+            let key = Self::normalize_device_key(if dev.endpoint_id.is_empty() {
+                &raw_key
+            } else {
+                &dev.endpoint_id
+            });
+            dev.endpoint_id = key.clone();
+            normalized.insert(key, dev);
+        }
+        self.devices = normalized;
+        if !self.last_selected_device_id.is_empty() {
+            self.last_selected_device_id =
+                Self::normalize_device_key(&self.last_selected_device_id);
+        }
+    }
+
+    pub fn load(path: &Path) -> Self {
+        match Self::try_load(path) {
+            Ok(Some(store)) => store,
+            Ok(None) | Err(_) => Self::default(),
+        }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{pid}.{seq}.tmp"));
+        std::fs::write(&tmp, &json)?;
+
+        // Retry atomic replace on Windows in case the background tray daemon momentarily has config.json open.
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(18));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+
+        // Maintain a rolling backup so power cuts or transient crashes can never wipe saved profiles.
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::write(&bak, &json);
         Ok(())
     }
 
+    pub fn get_device(&self, endpoint_id: &str) -> Option<&DeviceConfig> {
+        let key = Self::normalize_device_key(endpoint_id);
+        self.devices
+            .get(&key)
+            .or_else(|| self.devices.get(endpoint_id))
+            .or_else(|| {
+                self.devices
+                    .values()
+                    .find(|d| d.endpoint_id.eq_ignore_ascii_case(endpoint_id))
+            })
+    }
+
+    pub fn get_device_mut(&mut self, endpoint_id: &str) -> Option<&mut DeviceConfig> {
+        let key = Self::normalize_device_key(endpoint_id);
+        if self.devices.contains_key(&key) {
+            return self.devices.get_mut(&key);
+        }
+        let found_key = self
+            .devices
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(endpoint_id))
+            .cloned();
+        found_key.and_then(|k| self.devices.get_mut(&k))
+    }
+
     pub fn ensure_device(&mut self, endpoint_id: &str, display_name: &str) -> &mut DeviceConfig {
-        let key = endpoint_id.to_string();
+        let key = Self::normalize_device_key(endpoint_id);
+        // Migrate any legacy mixed-case key in place
+        if !self.devices.contains_key(&key) {
+            if let Some(legacy_key) = self
+                .devices
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&key))
+                .cloned()
+            {
+                if let Some(mut dev) = self.devices.remove(&legacy_key) {
+                    dev.endpoint_id = key.clone();
+                    self.devices.insert(key.clone(), dev);
+                }
+            }
+        }
+
+        // If Windows re-enumerated an existing physical headset/speaker under a new GUID,
+        // inherit its previously saved profile & parametric calibration by friendly name instead of resetting to Game!
+        let is_specific_name = display_name.len() >= 10
+            && display_name.contains('(')
+            && !display_name.eq_ignore_ascii_case("Default Output");
+        if !self.devices.contains_key(&key) && is_specific_name {
+            if let Some(prev) = self
+                .devices
+                .values()
+                .find(|d| d.display_name.eq_ignore_ascii_case(display_name))
+                .cloned()
+            {
+                let mut cloned = prev;
+                cloned.endpoint_id = key.clone();
+                cloned.display_name = display_name.to_string();
+                self.devices.insert(key.clone(), cloned);
+            }
+        }
+
         let entry = self
             .devices
-            .entry(key)
-            .or_insert_with(|| DeviceConfig::new(endpoint_id, display_name));
+            .entry(key.clone())
+            .or_insert_with(|| DeviceConfig::new(key, display_name));
         if !display_name.is_empty() && entry.display_name != display_name {
             entry.display_name = display_name.to_string();
         }
@@ -920,3 +1085,55 @@ Filter 5: ON PK Fc 3000 Hz Gain 1.5 dB Q 1.25
 Filter 6: ON HSC Fc 10000 Hz Gain 3.2 dB Q 0.72",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_persists_chosen_profile_recovers_from_backup_and_matches_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("tuner-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+
+        let mut store = TunerStore::default();
+        let dev = store.ensure_device(
+            "{0.0.0.00000000}.{08E0680D-B32D-4041-8F48-011D0F557040}",
+            "Headphones (soundcore Space Q45)",
+        );
+        dev.active_slot = ProfileSlot::Music;
+        dev.parametric_enabled = true;
+        dev.parametric_preset_name = "Soundcore Space Q45 (ANC On - Harman)".into();
+        store.save(&cfg).unwrap();
+
+        // Reload via try_load: must keep Music (never fall back to Game) and resolve uppercase/lowercase IDs
+        let mut loaded = TunerStore::try_load(&cfg).unwrap().unwrap();
+        let found = loaded
+            .get_device("{0.0.0.00000000}.{08e0680d-b32d-4041-8f48-011d0f557040}")
+            .expect("case-insensitive lookup must find saved device");
+        assert_eq!(found.active_slot, ProfileSlot::Music);
+        assert!(found.parametric_enabled);
+
+        // If Windows re-enumerates the exact same Q45 under a brand-new GUID, inherit its Music profile & PEQ!
+        let re_enum = loaded.ensure_device(
+            "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+            "Headphones (soundcore Space Q45)",
+        );
+        assert_eq!(re_enum.active_slot, ProfileSlot::Music);
+        assert!(re_enum.parametric_enabled);
+
+        // Simulate corrupted primary config.json: try_load must seamlessly recover from config.json.bak!
+        std::fs::write(&cfg, "{corrupted json").unwrap();
+        let recovered = TunerStore::try_load(&cfg).unwrap().unwrap();
+        assert_eq!(
+            recovered
+                .get_device("{0.0.0.00000000}.{08e0680d-b32d-4041-8f48-011d0f557040}")
+                .unwrap()
+                .active_slot,
+            ProfileSlot::Music
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

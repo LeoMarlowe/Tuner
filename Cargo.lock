@@ -3408,7 +3408,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tuner-apo"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "tuner-core",
  "windows 0.58.0",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "tuner-app"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "directories",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "tuner-core"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "log",

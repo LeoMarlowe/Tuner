@@ -24,6 +24,12 @@ use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 static MODULE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
 
+/// Exported engine revision marker checked by `tuner-app` so GUI-only updates never needlessly
+/// prompt to reinstall `tuner_apo.dll`, while real DSP/IPC upgrades trigger a single clean update.
+/// Bump this integer whenever `tuner_apo.dll` DSP or `IPC_VERSION` changes!
+#[no_mangle]
+pub static TUNER_APO_ENGINE_MARKER: [u8; 24] = *b"TUNER_APO_ENGINE_REV=4\0\0";
+
 #[no_mangle]
 pub extern "system" fn DllMain(
     hinst: HINSTANCE,

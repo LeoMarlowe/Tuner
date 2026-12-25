@@ -43,6 +43,10 @@ pub struct Offer {
     pub size: u64,
     /// Expected lowercase SHA-256 hex digest when provided by GitHub or a `.sha256` asset.
     pub sha256: Option<String>,
+    /// Optional companion `tuner_apo.dll` release asset so self-update keeps the APO DLL in lockstep.
+    pub apo_url: Option<String>,
+    pub apo_size: u64,
+    pub apo_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,7 +56,7 @@ pub enum Phase {
     UpToDate { at: Instant },
     Available(Offer),
     Downloading { offer: Offer, percent: u8 },
-    Ready { offer: Offer, file: PathBuf },
+    Ready { offer: Offer, file: PathBuf, apo_file: Option<PathBuf> },
     Restarting,
     Failed { message: String, retry: Option<Offer> },
 }
@@ -170,7 +174,7 @@ impl Updater {
                 }
             };
             let next = match download(&offer, &directory, progress) {
-                Ok(file) => Phase::Ready { offer, file },
+                Ok((file, apo_file)) => Phase::Ready { offer, file, apo_file },
                 Err(message) => Phase::Failed {
                     message,
                     retry: Some(offer),
@@ -181,7 +185,7 @@ impl Updater {
     }
 
     pub fn restart(&self) {
-        let Phase::Ready { offer, file } = self.phase() else {
+        let Phase::Ready { offer, file, apo_file } = self.phase() else {
             return;
         };
         let (phase, repaint, quit, directory) = (
@@ -195,7 +199,7 @@ impl Updater {
             // Stop the old tray daemon first so the newly launched executable spawns its updated tray daemon cleanly.
             crate::tray::notify_tray_quit();
             std::thread::sleep(Duration::from_millis(120));
-            match apply(&offer, &file, &directory) {
+            match apply(&offer, &file, apo_file.as_deref(), &directory) {
                 Ok(()) => {
                     if let Ok(mut q) = quit.lock() {
                         *q = true;
@@ -438,12 +442,39 @@ fn newest_offer(current: &str) -> Result<Option<Offer>, String> {
                 }
             }
 
+            // Optional companion `tuner_apo.dll` asset so self-update never leaves an older APO DLL next to tuner.exe
+            let (apo_url, apo_size, apo_sha256) = assets
+                .iter()
+                .find(|a| {
+                    a["name"]
+                        .as_str()
+                        .map(|n| n.eq_ignore_ascii_case("tuner_apo.dll"))
+                        .unwrap_or(false)
+                })
+                .and_then(|dll| {
+                    let u = dll["browser_download_url"].as_str()?.to_string();
+                    let sz = dll["size"].as_u64().unwrap_or(0);
+                    if !u.starts_with(DOWNLOAD_PREFIX) || sz == 0 || sz > MAX_DOWNLOAD {
+                        return None;
+                    }
+                    let d = dll["digest"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("sha256:"))
+                        .map(|s| s.to_ascii_lowercase())
+                        .filter(|s| is_sha256(s));
+                    Some((Some(u), sz, d))
+                })
+                .unwrap_or((None, 0, None));
+
             return Ok(Some(Offer {
                 version,
                 page,
                 url: Some(url),
                 size,
                 sha256,
+                apo_url,
+                apo_size,
+                apo_sha256,
             }));
         }
     }
@@ -455,21 +486,83 @@ fn newest_offer(current: &str) -> Result<Option<Offer>, String> {
         url: None,
         size: 0,
         sha256: None,
+        apo_url: None,
+        apo_size: 0,
+        apo_sha256: None,
     }))
 }
 
-fn download(offer: &Offer, directory: &Path, progress: impl Fn(u8)) -> Result<PathBuf, String> {
+fn download(offer: &Offer, directory: &Path, progress: impl Fn(u8)) -> Result<(PathBuf, Option<PathBuf>), String> {
     let url = offer
         .url
         .as_deref()
         .ok_or("No direct installer asset on this release.")?;
     std::fs::create_dir_all(directory).map_err(|_| "Couldn't create updates folder.".to_string())?;
     let destination = directory.join(format!("tuner-{}.exe", offer.version));
+    let apo_destination = directory.join(format!("tuner_apo-{}.dll", offer.version));
+
+    let download_apo = || -> Result<Option<PathBuf>, String> {
+        let Some(ref dll_url) = offer.apo_url else {
+            return Ok(None);
+        };
+        if apo_destination.is_file() {
+            if let Some(ref expected) = offer.apo_sha256 {
+                if file_sha256(&apo_destination).as_deref() == Some(expected.as_str()) {
+                    return Ok(Some(apo_destination.clone()));
+                }
+            }
+        }
+        let partial_dll = directory.join(format!("tuner_apo-{}.dll.partial", offer.version));
+        let res = (|| {
+            let response = get(&agent(), dll_url, "application/octet-stream")?;
+            let mut reader = response.into_reader().take(MAX_DOWNLOAD + 1);
+            let mut file = std::fs::File::create(&partial_dll)
+                .map_err(|_| "Couldn't save engine DLL update.".to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut written = 0u64;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|_| "Engine DLL download interrupted.".to_string())?;
+                if n == 0 {
+                    break;
+                }
+                written += n as u64;
+                if written > offer.apo_size || written > MAX_DOWNLOAD {
+                    return Err("Engine DLL larger than expected.".to_string());
+                }
+                hasher.update(&buf[..n]);
+                file.write_all(&buf[..n])
+                    .map_err(|_| "Couldn't write engine DLL update.".to_string())?;
+            }
+            file.flush().map_err(|_| "Couldn't flush engine DLL update.".to_string())?;
+            if written != offer.apo_size {
+                return Err("Engine DLL download ended early.".to_string());
+            }
+            let digest = hex(&hasher.finalize());
+            if let Some(ref expected) = offer.apo_sha256 {
+                if &digest != expected {
+                    return Err("Engine DLL checksum mismatch — discarded.".to_string());
+                }
+            }
+            drop(file);
+            std::fs::rename(&partial_dll, &apo_destination)
+                .map_err(|_| "Couldn't finalize engine DLL update.".to_string())?;
+            Ok(Some(apo_destination.clone()))
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&partial_dll);
+        }
+        res
+    };
+
     if destination.is_file() {
         if let Some(ref expected) = offer.sha256 {
             if file_sha256(&destination).as_deref() == Some(expected.as_str()) {
+                let apo_file = download_apo()?;
                 progress(100);
-                return Ok(destination);
+                return Ok((destination, apo_file));
             }
         }
     }
@@ -477,7 +570,9 @@ fn download(offer: &Offer, directory: &Path, progress: impl Fn(u8)) -> Result<Pa
     if let Ok(entries) = std::fs::read_dir(directory) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("tuner-") && (name.ends_with(".exe") || name.ends_with(".partial")) {
+            if (name.starts_with("tuner-") || name.starts_with("tuner_apo-"))
+                && (name.ends_with(".exe") || name.ends_with(".dll") || name.ends_with(".partial"))
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -507,7 +602,7 @@ fn download(offer: &Offer, directory: &Path, progress: impl Fn(u8)) -> Result<Pa
             hasher.update(&buffer[..read]);
             file.write_all(&buffer[..read])
                 .map_err(|_| "Couldn't write update to disk.".to_string())?;
-            let percent = ((written * 100) / offer.size.max(1)).min(99) as u8;
+            let percent = ((written * 100) / offer.size.max(1)).min(95) as u8;
             if percent != reported {
                 reported = percent;
                 progress(percent);
@@ -527,7 +622,8 @@ fn download(offer: &Offer, directory: &Path, progress: impl Fn(u8)) -> Result<Pa
         drop(file);
         std::fs::rename(&partial, &destination)
             .map_err(|_| "Couldn't finalize update file.".to_string())?;
-        Ok(destination.clone())
+        let apo_file = download_apo()?;
+        Ok((destination.clone(), apo_file))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -602,7 +698,7 @@ fn rollback_error(target: &Path, previous: &Path, failure: &str) -> String {
     }
 }
 
-fn apply(offer: &Offer, file: &Path, directory: &Path) -> Result<(), String> {
+fn apply(offer: &Offer, file: &Path, apo_file: Option<&Path>, directory: &Path) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Self-update is Windows-only.".into());
     }
@@ -615,6 +711,18 @@ fn apply(offer: &Offer, file: &Path, directory: &Path) -> Result<(), String> {
     }
     let previous = with_suffix(&target, ".previous");
     let incoming = with_suffix(&target, ".update");
+
+    // Stage companion `tuner_apo.dll` next to `tuner.exe` so the bundled engine stays in lockstep
+    if let (Some(apo_src), Some(folder)) = (apo_file, target.parent()) {
+        if apo_src.is_file() {
+            let apo_dst = folder.join("tuner_apo.dll");
+            let apo_tmp = folder.join("tuner_apo.dll.update");
+            if std::fs::copy(apo_src, &apo_tmp).is_ok() {
+                let _ = retry(|| std::fs::rename(&apo_tmp, &apo_dst));
+                let _ = std::fs::remove_file(&apo_tmp);
+            }
+        }
+    }
 
     let _ = std::fs::remove_file(&incoming);
     std::fs::copy(file, &incoming)
@@ -662,6 +770,9 @@ fn apply(offer: &Offer, file: &Path, directory: &Path) -> Result<(), String> {
         if marker.is_file() {
             let _ = std::fs::remove_file(&marker);
             let _ = std::fs::remove_file(file);
+            if let Some(apo_src) = apo_file {
+                let _ = std::fs::remove_file(apo_src);
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));

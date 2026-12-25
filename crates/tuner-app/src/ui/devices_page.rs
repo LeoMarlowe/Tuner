@@ -123,8 +123,7 @@ pub fn show_devices_page(
             for dev in devices {
                 let is_selected = dev.endpoint_id.eq_ignore_ascii_case(selected_id);
                 let saved_profile = store
-                    .devices
-                    .get(&dev.endpoint_id)
+                    .get_device(&dev.endpoint_id)
                     .map(|c| {
                         format!(
                             "{}{}",

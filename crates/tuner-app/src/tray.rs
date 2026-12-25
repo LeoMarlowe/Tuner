@@ -347,7 +347,13 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
 
     impl DaemonCtx {
         fn sync_from_disk_and_devices(&mut self, hwnd: HWND) {
-            self.store = TunerStore::load(&self.config_path);
+            // Only replace in-memory store when `config.json` reads & parses cleanly;
+            // NEVER wipe active profiles to `TunerStore::default()` (`Game`) on a transient Windows file lock!
+            match TunerStore::try_load(&self.config_path) {
+                Ok(Some(loaded)) => self.store = loaded,
+                Ok(None) => {}
+                Err(_) => {}
+            }
             let devices = enumerate_playback_devices();
             for d in &devices {
                 let entry = self.store.ensure_device(&d.endpoint_id, &d.friendly_name);
@@ -380,8 +386,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                 self.active_endpoint_id = self.store.last_selected_device_id.clone();
                 self.active_device_name = self
                     .store
-                    .devices
-                    .get(&self.active_endpoint_id)
+                    .get_device(&self.active_endpoint_id)
                     .map(|c| c.display_name.clone())
                     .unwrap_or_else(|| "Default Output".into());
             } else {
@@ -449,7 +454,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                         &DspParamsPod::from_device_with_volume(cfg, vol),
                     );
                 }
-                if let Some(active) = self.store.devices.get(&self.active_endpoint_id) {
+                if let Some(active) = self.store.get_device(&self.active_endpoint_id) {
                     shm.publish_default(
                         &active.endpoint_id,
                         &DspParamsPod::from_device_with_volume(active, self.endpoint_volume),
@@ -459,7 +464,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         }
 
         fn active_state(&self) -> (String, ProfileSlot, bool) {
-            if let Some(dev) = self.store.devices.get(&self.active_endpoint_id) {
+            if let Some(dev) = self.store.get_device(&self.active_endpoint_id) {
                 (dev.display_name.clone(), dev.active_slot, dev.enabled)
             } else {
                 (self.active_device_name.clone(), ProfileSlot::Game, true)

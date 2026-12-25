@@ -60,6 +60,73 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Compare two files by exact byte length and content (never fragile timestamps, which can drift
+/// across NTFS copies, reboots, timezone/DST shifts, or AV scans).
+pub fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() || ma.len() == 0 {
+        return false;
+    }
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+/// SHA-256 of the shipped `v0.0.4` `tuner_apo.dll` (IPC v3 + baked KU100/KEMAR HRIRs + Hadamard FDN +
+/// 3-band multiband leveler + ISO 226 loudness + crossfeed), which predates the `TUNER_APO_ENGINE_REV=4` tag.
+const V004_APO_SHA256: &str = "4e2a9b5b18190b6649f9a738302b3ef1c6b69d54c2a7e8be72e5ec76cc335664";
+
+/// Extract the embedded `TUNER_APO_ENGINE_REV=<N>` DSP/ABI revision from a `tuner_apo.dll` binary.
+pub fn read_apo_engine_rev(path: &Path) -> Option<u32> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let needle = b"TUNER_APO_ENGINE_REV=";
+    if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
+        let rest = &bytes[pos + needle.len()..];
+        let digits: Vec<u8> = rest
+            .iter()
+            .copied()
+            .take_while(|b| b.is_ascii_digit())
+            .collect();
+        if let Ok(s) = std::str::from_utf8(&digits) {
+            if let Ok(rev) = s.parse::<u32>() {
+                return Some(rev);
+            }
+        }
+    }
+    // Recognize the exact `v0.0.4` flagship DSP binary as revision 4
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if hex == V004_APO_SHA256 {
+        return Some(4);
+    }
+    None
+}
+
+/// Returns `true` only when the bundled `src` APO DLL actually carries a newer DSP/ABI revision
+/// than the installed `dst` DLL — immune to file timestamp drift, reboots, and GUI-only rebuilds!
+pub fn apo_dll_needs_update(src: &Path, dst: &Path) -> bool {
+    if src == dst || !src.is_file() {
+        return false;
+    }
+    if !dst.is_file() {
+        return true;
+    }
+    if files_identical(src, dst) {
+        return false;
+    }
+    match (read_apo_engine_rev(src), read_apo_engine_rev(dst)) {
+        (Some(src_rev), Some(dst_rev)) => src_rev > dst_rev,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => true,
+    }
+}
+
 #[cfg(windows)]
 pub fn inspect_engine_status() -> EngineStatus {
     use windows::core::PCWSTR;
@@ -71,17 +138,7 @@ pub fn inspect_engine_status() -> EngineStatus {
     let dll_installed = dll_path.is_file();
     let dll_outdated = if dll_installed {
         if let Some(src) = find_source_apo_dll() {
-            if src != dll_path {
-                match (std::fs::metadata(&src), std::fs::metadata(&dll_path)) {
-                    (Ok(ms), Ok(md)) => {
-                        ms.len() != md.len()
-                            || ms.modified().ok() > md.modified().ok()
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            }
+            apo_dll_needs_update(&src, &dll_path)
         } else {
             false
         }
@@ -281,8 +338,10 @@ fn ensure_data_acls(dir: &Path) {
     }
 }
 
+/// Replace `C:\ProgramData\Tuner\tuner_apo.dll` reliably even while `audiodg.exe` has the old DLL mapped,
+/// register COM/APO keys, and return `true` if `Audiosrv` needs to be restarted to load the new binary.
 #[cfg(windows)]
-pub fn install_engine_elevated() -> anyhow::Result<()> {
+fn install_engine_elevated_inner() -> anyhow::Result<bool> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE,
@@ -295,15 +354,66 @@ pub fn install_engine_elevated() -> anyhow::Result<()> {
     let src = find_source_apo_dll()
         .ok_or_else(|| anyhow::anyhow!("tuner_apo.dll not found next to tuner.exe"))?;
     let dst = installed_apo_dll_path();
+    let dst_new = data_dir.join("tuner_apo.dll.new");
+    let dst_old = data_dir.join("tuner_apo.dll.old");
 
-    // If audiodg.exe currently holds tuner_apo.dll open, stop Audiosrv briefly to replace cleanly.
-    let mut restarted = false;
-    if src != dst {
-        if std::fs::copy(&src, &dst).is_err() {
+    // Clean up any leftover old DLL from a prior hot-swap
+    let _ = std::fs::remove_file(&dst_old);
+    let _ = std::fs::remove_file(&dst_new);
+
+    let mut dll_changed = false;
+    let mut service_stopped = false;
+    if src != dst && !files_identical(&src, &dst) {
+        dll_changed = true;
+        std::fs::copy(&src, &dst_new)?;
+
+        // Strategy 1: On Windows, a DLL currently mapped into `audiodg.exe` can still be renamed aside!
+        // Rename `tuner_apo.dll` -> `tuner_apo.dll.old`, then atomically rename `tuner_apo.dll.new` -> `tuner_apo.dll`.
+        let swapped = if !dst.exists() {
+            std::fs::rename(&dst_new, &dst).is_ok()
+        } else if std::fs::rename(&dst, &dst_old).is_ok() {
+            match std::fs::rename(&dst_new, &dst) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = std::fs::rename(&dst_old, &dst);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        // Strategy 2 (fallback): Stop Audiosrv, wait up to 4 seconds for audiodg.exe to release the DLL, then swap.
+        if !swapped {
             let _ = run_quiet_cmd("net", &["stop", "Audiosrv", "/y"]);
-            restarted = true;
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            std::fs::copy(&src, &dst)?;
+            service_stopped = true;
+            let mut copied = false;
+            for _ in 0..26 {
+                let _ = std::fs::remove_file(&dst_old);
+                if std::fs::copy(&src, &dst).is_ok() && files_identical(&src, &dst) {
+                    copied = true;
+                    break;
+                }
+                if dst.exists() && std::fs::rename(&dst, &dst_old).is_ok() {
+                    if std::fs::rename(&dst_new, &dst).is_ok() && files_identical(&src, &dst) {
+                        copied = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let _ = std::fs::remove_file(&dst_new);
+            if !copied {
+                let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
+                anyhow::bail!("Could not replace C:\\ProgramData\\Tuner\\tuner_apo.dll while Windows Audio held it locked");
+            }
+        }
+
+        if !files_identical(&src, &dst) {
+            if service_stopped {
+                let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
+            }
+            anyhow::bail!("Installed tuner_apo.dll verification mismatch after copy");
         }
     }
 
@@ -313,7 +423,7 @@ pub fn install_engine_elevated() -> anyhow::Result<()> {
 
     // Register COM CLSID + AudioProcessingObjects metadata + DisableProtectedAudioDG = 1
     let dst_str = dst.to_string_lossy().to_string();
-    unsafe {
+    let reg_res: anyhow::Result<()> = unsafe {
         let write_sz = |subkey: &str, name: Option<&str>, val: &str| -> anyhow::Result<()> {
             let mut hk = HKEY::default();
             RegCreateKeyExW(
@@ -386,12 +496,24 @@ pub fn install_engine_elevated() -> anyhow::Result<()> {
             "DisableProtectedAudioDG",
             1,
         )?;
+        Ok(())
+    };
+
+    if let Err(err) = reg_res {
+        if service_stopped {
+            let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
+        }
+        return Err(err);
     }
 
-    if restarted {
+    if service_stopped {
         let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
+        let _ = std::fs::remove_file(&dst_old);
+        return Ok(false);
     }
-    Ok(())
+
+    let _ = std::fs::remove_file(data_dir.join("last_setup_error.txt"));
+    Ok(dll_changed)
 }
 
 /// Enumerate all active or paired/unplugged non-Hands-Free Windows playback device GUIDs directly
@@ -572,18 +694,22 @@ foreach ($guid in @({list_literal})) {{
 }
 
 /// One-click install & automatic attachment to EVERY active and paired non-Hands-Free Windows output
-/// in a single elevated pass with ONE `Audiosrv` restart.
+/// in a single elevated pass with ONE clean `Audiosrv` restart.
 #[cfg(windows)]
 pub fn install_and_attach_all_elevated() -> anyhow::Result<()> {
-    install_engine_elevated()?;
+    let dll_changed = install_engine_elevated_inner()?;
     let guids = enumerate_attachable_render_guids();
     if !guids.is_empty() {
         let _ = take_fx_keys_ownership_batch(&guids);
         for guid in &guids {
             let _ = attach_device_registry_only(guid);
         }
+    }
+    if dll_changed || !guids.is_empty() {
         restart_audio_service();
     }
+    let _ = std::fs::remove_file(program_data_dir().join("tuner_apo.dll.old"));
+    let _ = std::fs::remove_file(program_data_dir().join("last_setup_error.txt"));
     Ok(())
 }
 
@@ -746,19 +872,28 @@ fn write_reg_multi_sz(
 #[cfg(windows)]
 fn restart_audio_service() {
     let _ = run_quiet_cmd("net", &["stop", "Audiosrv", "/y"]);
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Give audiodg.exe a brief window to unload tuner_apo.dll.old before restarting Audiosrv.
+    let old = program_data_dir().join("tuner_apo.dll.old");
+    for _ in 0..8 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
 }
 
 #[cfg(windows)]
 pub fn attach_device_elevated(endpoint_or_guid: &str) -> anyhow::Result<()> {
-    // Always ensure engine DLL & COM registration are up to date first.
-    install_engine_elevated()?;
+    // Always ensure engine DLL & COM registration are up to date first (single Audiosrv restart below).
+    let _ = install_engine_elevated_inner()?;
 
     let guid = extract_endpoint_guid(endpoint_or_guid);
     let _ = take_fx_key_ownership(&guid);
     attach_device_registry_only(&guid)?;
     restart_audio_service();
+    let _ = std::fs::remove_file(program_data_dir().join("last_setup_error.txt"));
     Ok(())
 }
 
@@ -989,6 +1124,47 @@ pub fn uninstall_engine_elevated() -> anyhow::Result<()> {
     }
 
     let _ = std::fs::remove_file(installed_apo_dll_path());
+    let _ = std::fs::remove_file(program_data_dir().join("tuner_apo.dll.old"));
     let _ = run_quiet_cmd("net", &["start", "Audiosrv"]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apo_revision_check_ignores_timestamps_and_gui_only_rebuilds() {
+        let dir = std::env::temp_dir().join(format!("tuner-apo-cmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.dll");
+        let b = dir.join("b.dll");
+
+        // Identical bytes with different mtimes -> never outdated
+        std::fs::write(&a, b"PE-header-A-TUNER_APO_ENGINE_REV=4\0").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&b, b"PE-header-A-TUNER_APO_ENGINE_REV=4\0").unwrap();
+        assert!(files_identical(&a, &b));
+        assert!(!apo_dll_needs_update(&a, &b));
+
+        // GUI-only rebuild (different PE timestamp bytes, same ENGINE_REV=4) -> never outdated!
+        std::fs::write(&a, b"PE-header-B-TUNER_APO_ENGINE_REV=4\0").unwrap();
+        assert!(!apo_dll_needs_update(&a, &b));
+
+        // Genuine DSP upgrade (REV 5 > REV 4) -> triggers update once!
+        std::fs::write(&a, b"PE-header-C-TUNER_APO_ENGINE_REV=5\0").unwrap();
+        assert!(apo_dll_needs_update(&a, &b));
+
+        // Legacy v0.0.1-v0.0.3 DLL without ENGINE_REV tag -> triggers update!
+        std::fs::write(&b, b"legacy-v003-dll-bytes").unwrap();
+        assert!(apo_dll_needs_update(&a, &b));
+
+        // Never downgrade a newer installed DLL (REV 5) with an older bundled DLL (REV 4)
+        std::fs::write(&a, b"PE-header-D-TUNER_APO_ENGINE_REV=4\0").unwrap();
+        std::fs::write(&b, b"PE-header-E-TUNER_APO_ENGINE_REV=5\0").unwrap();
+        assert!(!apo_dll_needs_update(&a, &b));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

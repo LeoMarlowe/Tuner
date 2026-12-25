@@ -157,9 +157,15 @@ impl TunerApp {
                 .map(|d| d.endpoint_id.clone())
                 .unwrap_or_else(|| "default".into())
         } else if !store.last_selected_device_id.is_empty()
-            && devices.iter().any(|d| d.endpoint_id == store.last_selected_device_id)
+            && devices
+                .iter()
+                .any(|d| d.endpoint_id.eq_ignore_ascii_case(&store.last_selected_device_id))
         {
-            store.last_selected_device_id.clone()
+            devices
+                .iter()
+                .find(|d| d.endpoint_id.eq_ignore_ascii_case(&store.last_selected_device_id))
+                .map(|d| d.endpoint_id.clone())
+                .unwrap_or_else(|| store.last_selected_device_id.clone())
         } else {
             devices
                 .first()
@@ -183,8 +189,7 @@ impl TunerApp {
         let autostart_actual = is_autostart_enabled();
         let endpoint_volume = get_endpoint_master_volume(&selected_device_id);
         let initial_params = store
-            .devices
-            .get(&selected_device_id)
+            .get_device(&selected_device_id)
             .map(|d| DspParamsPod::from_device_with_volume(d, endpoint_volume))
             .unwrap_or_default();
 
@@ -272,7 +277,6 @@ impl TunerApp {
             }
         }
         app.publish_all_devices_to_ipc();
-        app.sync_tray_state();
         app
     }
 
@@ -292,7 +296,7 @@ impl TunerApp {
     }
 
     fn active_device(&self) -> Option<&DeviceConfig> {
-        self.store.devices.get(&self.selected_device_id)
+        self.store.get_device(&self.selected_device_id)
     }
 
     /// Push EVERY saved device profile into its own dedicated lock-free IPC slot simultaneously!
@@ -333,8 +337,9 @@ impl TunerApp {
         let apply_local = self.should_apply_local_dsp();
         self.atmos_player
             .set_endpoint(self.selected_device_id.clone(), apply_local);
+        // Mark dirty for debounced save; tray daemon is notified ONLY after `save_now()` commits to disk
+        // so it never reloads stale config.json or fights Windows rename locks!
         self.dirty_since = Some(Instant::now());
-        self.sync_tray_state();
     }
 
     fn should_apply_local_dsp(&self) -> bool {
@@ -361,21 +366,23 @@ impl TunerApp {
         }
     }
 
-    fn sync_tray_state(&self) {
-        tray::notify_tray_reload();
-    }
-
     fn save_now(&mut self) {
-        self.store.last_selected_device_id = self.selected_device_id.clone();
-        if let Err(err) = self.store.save(&self.config_path) {
-            log::warn!("Failed to save config: {err}");
-        } else {
-            self.config_mtime = std::fs::metadata(&self.config_path)
-                .and_then(|m| m.modified())
-                .ok();
-            tray::notify_tray_reload();
+        self.store.last_selected_device_id =
+            TunerStore::normalize_device_key(&self.selected_device_id);
+        match self.store.save(&self.config_path) {
+            Ok(()) => {
+                self.config_mtime = std::fs::metadata(&self.config_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                self.dirty_since = None;
+                tray::notify_tray_reload();
+            }
+            Err(err) => {
+                log::warn!("Failed to save config (will retry): {err}");
+                // Keep dirty_since active so poll_events retries cleanly on the next tick instead of dropping user changes.
+                self.dirty_since = Some(Instant::now());
+            }
         }
-        self.dirty_since = None;
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -421,7 +428,6 @@ impl TunerApp {
             }
         }
         self.publish_all_devices_to_ipc();
-        self.sync_tray_state();
     }
 
     fn toggle_audition(&mut self) {
@@ -477,7 +483,6 @@ impl TunerApp {
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.save_now();
         tray::ensure_tray_daemon_running();
-        tray::notify_tray_reload();
         // If Atmos Studio or Audition is actively streaming audio inside the GUI, hide window instead of killing audio.
         if self.atmos_player.is_playing() || self.audition.is_playing() {
             self.hidden_to_tray = true;
@@ -532,10 +537,12 @@ impl TunerApp {
         if self.dirty_since.is_none() && self.last_config_poll.elapsed() >= Duration::from_millis(350) {
             self.last_config_poll = Instant::now();
             if let Ok(mtime) = std::fs::metadata(&self.config_path).and_then(|m| m.modified()) {
-                if self.config_mtime.map(|prev| mtime > prev).unwrap_or(false) {
-                    self.config_mtime = Some(mtime);
-                    self.store = TunerStore::load(&self.config_path);
-                    self.publish_all_devices_to_ipc();
+                if self.config_mtime.map(|prev| mtime > prev).unwrap_or(true) {
+                    if let Ok(Some(reloaded)) = TunerStore::try_load(&self.config_path) {
+                        self.config_mtime = Some(mtime);
+                        self.store = reloaded;
+                        self.publish_all_devices_to_ipc();
+                    }
                 }
             }
         }
@@ -546,7 +553,14 @@ impl TunerApp {
                 self.refresh_devices();
                 chrome::show_and_focus_main_window();
                 match res {
-                    Ok(()) => self.toast(success_msg),
+                    Ok(()) if !self.engine.dll_outdated => self.toast(success_msg),
+                    Ok(()) => {
+                        let detail = std::fs::read_to_string(
+                            crate::apo_installer::program_data_dir().join("last_setup_error.txt"),
+                        )
+                        .unwrap_or_else(|_| "Audio engine DLL is still in use — try again".into());
+                        self.toast(format!("Engine update incomplete: {}", detail.trim()));
+                    }
                     Err(err) => self.toast(format!("Setup cancelled or failed: {err}")),
                 }
             }
@@ -641,6 +655,9 @@ impl TunerApp {
 
 impl Drop for TunerApp {
     fn drop(&mut self) {
+        if self.dirty_since.is_some() {
+            self.save_now();
+        }
         self.audition.stop();
         self.atmos_player.stop();
     }
@@ -1319,6 +1336,9 @@ impl TunerApp {
         self.stage_view = stage_view;
         if ev.changed {
             self.publish_active_device();
+            if ev.save_immediately {
+                self.save_now();
+            }
         }
         if ev.toggle_audition {
             self.toggle_audition();
