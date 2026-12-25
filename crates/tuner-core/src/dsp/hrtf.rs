@@ -10,7 +10,10 @@
 
 use super::biquad::{BiquadCoeffs, FilterKind, MultiBiquad};
 use super::fft::{Complex, FftPlan};
+use crate::ipc::HRIR_PATH_CAP;
 use std::path::Path;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 
 const BLOCK_SIZE: usize = 256;
 const FFT_SIZE: usize = BLOCK_SIZE * 2;
@@ -544,7 +547,7 @@ impl LoadedHrir {
 /// Real-time uniformly partitioned FFT convolver for 7 virtual speakers -> 2 binaural ears.
 pub(crate) struct PartitionedHrirConvolver {
     plan: FftPlan,
-    hrir: Option<LoadedHrir>,
+    hrir: Option<Arc<LoadedHrir>>,
     in_buf: [[f32; BLOCK_SIZE]; 7],
     prev_in: [[f32; BLOCK_SIZE]; 7],
     fdl: Vec<Vec<Vec<Complex>>>,
@@ -577,9 +580,16 @@ impl PartitionedHrirConvolver {
         }
     }
 
-    pub(crate) fn set_hrir(&mut self, hrir: Option<LoadedHrir>) {
-        self.hrir = hrir;
+    /// Replace the active HRIR pointer and return the previous `Arc` so the caller can drop it
+    /// off the real-time audio thread (0 heap allocations or deallocations!).
+    pub(crate) fn swap_hrir(&mut self, hrir: Option<Arc<LoadedHrir>>) -> Option<Arc<LoadedHrir>> {
+        let prev = std::mem::replace(&mut self.hrir, hrir);
         self.reset();
+        prev
+    }
+
+    pub(crate) fn set_hrir(&mut self, hrir: Option<Arc<LoadedHrir>>) {
+        let _ = self.swap_hrir(hrir);
     }
 
     pub(crate) fn has_hrir(&self) -> bool {
@@ -667,9 +677,110 @@ impl PartitionedHrirConvolver {
     }
 }
 
+enum HrirWorkerCmd {
+    LoadWav {
+        path_buf: [u8; HRIR_PATH_CAP],
+        path_len: usize,
+        sample_rate: f32,
+    },
+    DropOld(Arc<LoadedHrir>),
+    Shutdown,
+}
+
+struct HrirLoadedMsg {
+    path_buf: [u8; HRIR_PATH_CAP],
+    path_len: usize,
+    sample_rate: f32,
+    hrir: Option<Arc<LoadedHrir>>,
+}
+
+/// Dedicated off-thread HRIR loader & garbage collector so custom HeSuVi `.wav` disk I/O,
+/// 16-lobe sinc resampling, FFT precomputation, and `LoadedHrir` drops NEVER touch the RT audio thread.
+/// Cleanly shuts down and joins on `Drop` so `tuner_apo.dll` unloads with zero dangling threads.
+struct HrirWorker {
+    req_tx: mpsc::SyncSender<HrirWorkerCmd>,
+    res_rx: mpsc::Receiver<HrirLoadedMsg>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HrirWorker {
+    fn spawn() -> Option<Self> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<HrirWorkerCmd>(8);
+        let (res_tx, res_rx) = mpsc::sync_channel::<HrirLoadedMsg>(4);
+        let handle = std::thread::Builder::new()
+            .name("tuner-hrir-loader".into())
+            .spawn(move || {
+                while let Ok(cmd) = req_rx.recv() {
+                    match cmd {
+                        HrirWorkerCmd::LoadWav {
+                            path_buf,
+                            path_len,
+                            sample_rate,
+                        } => {
+                            let len = path_len.min(HRIR_PATH_CAP);
+                            let hrir = std::str::from_utf8(&path_buf[..len])
+                                .ok()
+                                .and_then(|s| LoadedHrir::load_wav(Path::new(s), sample_rate).ok())
+                                .map(Arc::new);
+                            let _ = res_tx.try_send(HrirLoadedMsg {
+                                path_buf,
+                                path_len: len,
+                                sample_rate,
+                                hrir,
+                            });
+                        }
+                        HrirWorkerCmd::DropOld(old) => {
+                            drop(old);
+                        }
+                        HrirWorkerCmd::Shutdown => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx,
+            res_rx,
+            handle: Some(handle),
+        })
+    }
+
+    #[inline]
+    fn request_load(&self, path_buf: [u8; HRIR_PATH_CAP], path_len: usize, sample_rate: f32) {
+        let _ = self.req_tx.try_send(HrirWorkerCmd::LoadWav {
+            path_buf,
+            path_len,
+            sample_rate,
+        });
+    }
+
+    #[inline]
+    fn defer_drop(&self, old: Arc<LoadedHrir>) {
+        // Only offload if this is the last strong reference (cached KU100/KEMAR have strong_count >= 2
+        // and decrementing their refcount does zero heap deallocation).
+        if Arc::strong_count(&old) == 1 {
+            let _ = self.req_tx.try_send(HrirWorkerCmd::DropOld(old));
+        }
+    }
+
+    #[inline]
+    fn try_recv(&self) -> Option<HrirLoadedMsg> {
+        self.res_rx.try_recv().ok()
+    }
+}
+
+impl Drop for HrirWorker {
+    fn drop(&mut self) {
+        let _ = self.req_tx.try_send(HrirWorkerCmd::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Complete Flagship Surround Virtualizer (supports 2ch, 6ch 5.1, and 8ch 7.1 input):
 /// Defaults out-of-the-box to studio-measured **Neumann KU100 (SADIE II D1)** 14ch HRIR +
-/// **4-Channel Hadamard FDN Studio Room** with zero external files required!
+/// **4-Channel Hadamard FDN Studio Room** with zero external files required and strictly
+/// zero real-time heap allocations, deallocations, or disk I/O during playback & HRIR switching!
 pub struct SurroundVirtualizer {
     sample_rate: f32,
     bass_split: BassSplit,
@@ -683,9 +794,16 @@ pub struct SurroundVirtualizer {
     delay_center: DelayLine,
     // 4-Channel Orthogonal Hadamard FDN Studio Room
     room_fdn: StudioRoomFdn,
+    // Pre-loaded & cached studio HRIRs (built in non-RT `configure()` so RT switching is a 0-alloc Arc swap!)
+    baked_ku100: Option<Arc<LoadedHrir>>,
+    baked_kemar: Option<Arc<LoadedHrir>>,
     // Partitioned 14-channel measured HRIR convolver (Baked KU100 / Baked KEMAR / External HeSuVi WAV)
     convolver: PartitionedHrirConvolver,
-    loaded_hrir_path: String,
+    // Fixed stack buffer for active HRIR path (0 heap allocations on RT path comparison/update!)
+    loaded_path_buf: [u8; HRIR_PATH_CAP],
+    loaded_path_len: usize,
+    // Off-thread worker for external custom HeSuVi `.wav` files & deferred `Arc<LoadedHrir>` drops
+    worker: Option<HrirWorker>,
     smooth_mix: f32,
 }
 
@@ -702,14 +820,20 @@ impl SurroundVirtualizer {
             delay_r: DelayLine::new(256),
             delay_center: DelayLine::new(1024),
             room_fdn: StudioRoomFdn::new(sample_rate),
+            baked_ku100: None,
+            baked_kemar: None,
             convolver: PartitionedHrirConvolver::new(),
-            loaded_hrir_path: String::from("__uninit__"),
+            loaded_path_buf: [0u8; HRIR_PATH_CAP],
+            loaded_path_len: 0,
+            worker: HrirWorker::spawn(),
             smooth_mix: 0.0,
         };
         sv.configure(sample_rate);
         sv
     }
 
+    /// Non-RT configuration (runs in `new()` and `LockForProcess`): pre-loads and resamples BOTH
+    /// studio-measured HRIRs (`Neumann KU100` & `KEMAR`) so RT switching does zero work or allocation.
     pub fn configure(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(8000.0);
         self.bass_split.configure(self.sample_rate, 120.0);
@@ -722,11 +846,25 @@ impl SurroundVirtualizer {
         self.rear_pinna_l.set_immediate(rear_pinna);
         self.rear_pinna_r.set_immediate(rear_pinna);
         self.room_fdn.configure(self.sample_rate);
-        // Re-resample active HRIR if sample rate changed
-        let prev = self.loaded_hrir_path.clone();
-        self.loaded_hrir_path = String::from("__uninit__");
-        if prev != "__uninit__" {
-            self.set_hrir_path(&prev);
+
+        self.baked_ku100 = LoadedHrir::load_baked_ku100(self.sample_rate).ok().map(Arc::new);
+        self.baked_kemar = LoadedHrir::load_baked_kemar(self.sample_rate).ok().map(Arc::new);
+
+        let prev_buf = self.loaded_path_buf;
+        let prev_len = self.loaded_path_len;
+        let prev_str = std::str::from_utf8(&prev_buf[..prev_len]).unwrap_or("");
+        if prev_str == crate::profile::HRIR_ANALYTIC_SENTINEL {
+            self.convolver.set_hrir(None);
+        } else if prev_str == crate::profile::HRIR_KEMAR_SENTINEL {
+            self.convolver.set_hrir(self.baked_kemar.clone());
+        } else if prev_str.is_empty() || prev_str == crate::profile::HRIR_KU100_SENTINEL {
+            self.convolver.set_hrir(self.baked_ku100.clone());
+        } else {
+            // Re-load external custom WAV at new sample rate off-thread (keeping KU100 active until ready)
+            self.convolver.set_hrir(self.baked_ku100.clone());
+            if let Some(ref worker) = self.worker {
+                worker.request_load(prev_buf, prev_len, self.sample_rate);
+            }
         }
     }
 
@@ -743,43 +881,91 @@ impl SurroundVirtualizer {
         self.convolver.reset();
     }
 
-    /// Select the spatial HRIR engine (only runs on parameter change, never inside the sample loop):
-    /// - `""` or `"__ku100__"` -> Built-in studio-measured **Neumann KU100 (`SADIE II D1`)** 14-ch HRIR
-    /// - `"__kemar__"` -> Built-in studio-measured **KEMAR (`SADIE II D2`)** 14-ch HRIR
-    /// - `"__analytic__"` -> Zero-latency mathematical HRTF
-    /// - Any file path -> External 14-channel HeSuVi `.wav` HRIR (falls back cleanly to baked KU100 if missing)
+    #[inline]
+    fn retire_hrir(&self, old: Option<Arc<LoadedHrir>>) {
+        if let Some(arc) = old {
+            if let Some(ref worker) = self.worker {
+                worker.defer_drop(arc);
+            }
+        }
+    }
+
+    /// Wait-free check for any custom external HeSuVi `.wav` finished by the background worker thread.
+    /// Zero heap allocations or deallocations.
+    #[inline]
+    pub fn poll_loaded_hrir(&mut self) {
+        let Some(ref worker) = self.worker else {
+            return;
+        };
+        while let Some(msg) = worker.try_recv() {
+            let matches_current = msg.path_len == self.loaded_path_len
+                && msg.path_buf[..msg.path_len] == self.loaded_path_buf[..self.loaded_path_len]
+                && (msg.sample_rate - self.sample_rate).abs() < 1.0;
+            if matches_current {
+                let next = msg.hrir.or_else(|| self.baked_ku100.clone());
+                let prev = self.convolver.swap_hrir(next);
+                self.retire_hrir(prev);
+            } else if let Some(stale) = msg.hrir {
+                self.retire_hrir(Some(stale));
+            }
+        }
+    }
+
+    /// Strictly zero-allocation, real-time safe HRIR selection:
+    /// - `""` or `"__ku100__"` -> Instant 0-alloc pointer swap to pre-cached **Neumann KU100 (`SADIE II D1`)**
+    /// - `"__kemar__"` -> Instant 0-alloc pointer swap to pre-cached **KEMAR (`SADIE II D2`)**
+    /// - `"__analytic__"` -> Instant 0-alloc switch to zero-latency Analytic HRTF
+    /// - Custom file path -> Dispatches non-blocking load to `HrirWorker` (zero disk I/O or alloc on RT thread!)
     pub fn set_hrir_path(&mut self, path: &str) {
-        if self.loaded_hrir_path == path {
+        self.poll_loaded_hrir();
+
+        let raw = path.as_bytes();
+        let copy_len = raw.len().min(HRIR_PATH_CAP);
+        if copy_len == self.loaded_path_len && raw[..copy_len] == self.loaded_path_buf[..copy_len] {
             return;
         }
-        self.loaded_hrir_path.clear();
-        self.loaded_hrir_path.push_str(path);
+        self.loaded_path_buf[..copy_len].copy_from_slice(&raw[..copy_len]);
+        self.loaded_path_len = copy_len;
 
         if path == crate::profile::HRIR_ANALYTIC_SENTINEL {
-            self.convolver.set_hrir(None);
+            let prev = self.convolver.swap_hrir(None);
+            self.retire_hrir(prev);
             return;
         }
         if path.is_empty() || path == crate::profile::HRIR_KU100_SENTINEL {
-            match LoadedHrir::load_baked_ku100(self.sample_rate) {
-                Ok(hrir) => self.convolver.set_hrir(Some(hrir)),
-                Err(_) => self.convolver.set_hrir(None),
-            }
+            let prev = self.convolver.swap_hrir(self.baked_ku100.clone());
+            self.retire_hrir(prev);
             return;
         }
         if path == crate::profile::HRIR_KEMAR_SENTINEL {
-            match LoadedHrir::load_baked_kemar(self.sample_rate) {
-                Ok(hrir) => self.convolver.set_hrir(Some(hrir)),
-                Err(_) => self.convolver.set_hrir(None),
-            }
+            let prev = self.convolver.swap_hrir(self.baked_kemar.clone());
+            self.retire_hrir(prev);
             return;
         }
 
-        match LoadedHrir::load_wav(Path::new(path), self.sample_rate) {
-            Ok(hrir) => self.convolver.set_hrir(Some(hrir)),
-            Err(err) => {
-                log::warn!("Failed to load external HRIR '{}': {}, falling back to baked KU100", path, err);
-                self.convolver
-                    .set_hrir(LoadedHrir::load_baked_ku100(self.sample_rate).ok());
+        // External custom HeSuVi `.wav`: dispatch off-thread so RT audio never stalls or allocates!
+        if let Some(ref worker) = self.worker {
+            worker.request_load(self.loaded_path_buf, copy_len, self.sample_rate);
+        }
+    }
+
+    /// Non-RT synchronous HRIR load (for offline export and deterministic unit tests).
+    pub fn set_hrir_path_blocking(&mut self, path: &str) {
+        let raw = path.as_bytes();
+        let copy_len = raw.len().min(HRIR_PATH_CAP);
+        self.loaded_path_buf[..copy_len].copy_from_slice(&raw[..copy_len]);
+        self.loaded_path_len = copy_len;
+
+        if path == crate::profile::HRIR_ANALYTIC_SENTINEL {
+            self.convolver.set_hrir(None);
+        } else if path.is_empty() || path == crate::profile::HRIR_KU100_SENTINEL {
+            self.convolver.set_hrir(self.baked_ku100.clone());
+        } else if path == crate::profile::HRIR_KEMAR_SENTINEL {
+            self.convolver.set_hrir(self.baked_kemar.clone());
+        } else {
+            match LoadedHrir::load_wav(Path::new(path), self.sample_rate) {
+                Ok(hrir) => self.convolver.set_hrir(Some(Arc::new(hrir))),
+                Err(_) => self.convolver.set_hrir(self.baked_ku100.clone()),
             }
         }
     }
@@ -799,15 +985,13 @@ impl SurroundVirtualizer {
         if channels < 2 {
             return;
         }
+        // Pick up any async custom HRIR completed by the worker thread (single lock-free try_recv)
+        self.poll_loaded_hrir();
+
         let target_mix = if enabled { intensity.clamp(0.0, 1.0) } else { 0.0 };
         if target_mix < 1e-4 && self.smooth_mix < 1e-4 {
             self.smooth_mix = 0.0;
             return;
-        }
-
-        // Ensure default baked Neumann KU100 HRIR is initialized if enabled before an explicit path call
-        if self.loaded_hrir_path == "__uninit__" {
-            self.set_hrir_path("");
         }
 
         let sr = self.sample_rate;

@@ -30,13 +30,19 @@ pub fn device_id_hash(endpoint_id: &str) -> u64 {
     }
 }
 
-/// Extract the bare `{guid}` suffix from a full MMDevice endpoint ID like `{0.0.0.00000000}.{guid}`.
-pub fn extract_endpoint_guid(endpoint_id: &str) -> String {
+/// Zero-allocation slice helper extracting the bare `{guid}` suffix from `{0.0.0.00000000}.{guid}`.
+#[inline]
+pub fn extract_endpoint_guid_str(endpoint_id: &str) -> &str {
     let trimmed = endpoint_id.trim();
     if let Some((_, rhs)) = trimmed.rsplit_once('.') {
         if rhs.starts_with('{') && rhs.ends_with('}') {
-            return rhs.to_ascii_lowercase();
+            return rhs;
         }
     }
-    trimmed.to_ascii_lowercase()
+    trimmed
+}
+
+/// Extract the bare `{guid}` suffix from a full MMDevice endpoint ID like `{0.0.0.00000000}.{guid}`.
+pub fn extract_endpoint_guid(endpoint_id: &str) -> String {
+    extract_endpoint_guid_str(endpoint_id).to_ascii_lowercase()
 }

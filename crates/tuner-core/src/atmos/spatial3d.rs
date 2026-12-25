@@ -781,7 +781,7 @@ impl AtmosBinauralRenderer {
                 match LoadedHrir::load_wav(Path::new(&config.hrir_path), self.sample_rate) {
                     Ok(loaded) => {
                         self.loaded_hrir_path = config.hrir_path.clone();
-                        self.hrir_convolver.set_hrir(Some(loaded));
+                        self.hrir_convolver.set_hrir(Some(std::sync::Arc::new(loaded)));
                     }
                     Err(_) => {
                         self.loaded_hrir_path.clear();

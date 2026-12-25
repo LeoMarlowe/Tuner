@@ -129,8 +129,18 @@ impl TunerDspEngine {
         }
     }
 
-    /// Update DSP targets from a POD parameter snapshot. Only loads HRIR from disk if path changed.
+    /// Update DSP targets from a POD parameter snapshot. Strictly zero-allocation & real-time safe:
+    /// baked KU100/KEMAR/Analytic switches are instant `Arc` swaps; custom external `.wav` paths load off-thread!
     pub fn apply_params(&mut self, params: &DspParamsPod) {
+        self.apply_params_inner(params, false);
+    }
+
+    /// Non-RT synchronous parameter apply (blocks on external custom `.wav` HRIR load for offline export/tests).
+    pub fn apply_params_sync(&mut self, params: &DspParamsPod) {
+        self.apply_params_inner(params, true);
+    }
+
+    fn apply_params_inner(&mut self, params: &DspParamsPod, blocking_hrir: bool) {
         self.params = *params;
         let sr = self.sample_rate;
         let slot = params.slot();
@@ -197,16 +207,30 @@ impl TunerDspEngine {
         };
         self.bass_boost_filter.set_target(bass_c);
 
-        // Optional 14-channel measured HeSuVi HRIR (e.g. atmos.wav / atmos-.wav)
+        // Built-in studio HRIRs (KU100/KEMAR) swap instantaneously with 0 allocs; custom WAV loads off-thread!
         if params.surround_virtualizer != 0 {
-            self.virtualizer.set_hrir_path(params.hrir_path_str());
+            if blocking_hrir {
+                self.virtualizer.set_hrir_path_blocking(params.hrir_path_str());
+            } else {
+                self.virtualizer.set_hrir_path(params.hrir_path_str());
+            }
         }
     }
 
-    /// Process an interleaved 32-bit float audio buffer in-place. Zero heap allocations!
+    /// Process an interleaved 32-bit float audio buffer in-place. Strictly zero heap allocations!
     pub fn process_interleaved(&mut self, buf: &mut [f32]) {
         let ch = self.channels;
         if ch == 0 || buf.is_empty() {
+            return;
+        }
+        let max_chunk_samples = self.dry_scratch.len() - (self.dry_scratch.len() % ch);
+        if max_chunk_samples > 0 && buf.len() > max_chunk_samples {
+            let mut off = 0;
+            while off < buf.len() {
+                let end = (off + max_chunk_samples).min(buf.len());
+                self.process_interleaved(&mut buf[off..end]);
+                off = end;
+            }
             return;
         }
         let frames = buf.len() / ch;
@@ -336,7 +360,7 @@ impl TunerDspEngine {
             }
         }
 
-        // 9. Look-ahead True-Peak Brickwall Limiter (-0.3 dBFS ceiling)
+        // 9. Look-ahead ITU-R BS.1770-4 4x Polyphase FIR True-Peak Limiter (-1.0 dBTP ceiling)
         self.limiter
             .process_interleaved(buf, ch, self.params.limiter_enabled != 0);
 
@@ -529,6 +553,100 @@ mod tests {
     }
 
     #[test]
+    fn polyphase_true_peak_limiter_catches_12khz_45deg_and_plus3dbtp_intersample_peaks() {
+        let sr = 48000.0;
+        let mut lim = LookaheadLimiter::new(sr);
+
+        // Independent 16x windowed-sinc true-peak evaluator (ground-truth DAC reconstruction)
+        let eval_true_peak_16x = |mono: &[f32]| -> f32 {
+            let mut max_tp = 0.0_f32;
+            let radius = 16isize;
+            let n = mono.len() as isize;
+            for i in radius..(n - radius) {
+                for sub in 0..16 {
+                    let frac = (sub as f64) / 16.0;
+                    let mut acc = 0.0_f64;
+                    let mut wsum = 0.0_f64;
+                    for k in -radius..=radius {
+                        let d = frac - (k as f64);
+                        let sinc = if d.abs() < 1e-12 {
+                            1.0
+                        } else {
+                            let a = std::f64::consts::PI * d;
+                            a.sin() / a
+                        };
+                        let win = 0.5 * (1.0 + (std::f64::consts::PI * d / (radius as f64 + 1.0)).cos());
+                        let w = sinc * win;
+                        wsum += w;
+                        acc += (mono[(i + k) as usize] as f64) * w;
+                    }
+                    let v = (acc / wsum).abs() as f32;
+                    if v > max_tp {
+                        max_tp = v;
+                    }
+                }
+            }
+            max_tp
+        };
+
+        // Case 1: Full-scale 12 kHz @ 48 kHz with 45° phase offset (samples = ±0.7071, true peak = 1.0000 = 0.0 dBTP!)
+        // Previously bypassed Catmull-Rom (which read 0.884 < 0.891); polyphase FIR MUST catch & hold <= -1.0 dBTP!
+        let frames = 2048;
+        let mut buf = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let s = (std::f64::consts::FRAC_PI_2 * (i as f64) + std::f64::consts::FRAC_PI_4).sin() as f32;
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+        lim.process_interleaved(&mut buf, 2, true);
+        let steady_l: Vec<f32> = buf.chunks_exact(2).skip(512).map(|f| f[0]).collect();
+        let tp_12k = eval_true_peak_16x(&steady_l);
+        assert!(
+            tp_12k <= 0.896,
+            "12 kHz 45° tone exceeded -1.0 dBTP ceiling! Measured true peak = {tp_12k:.5} ({:+.2} dBTP)",
+            20.0 * tp_12k.log10()
+        );
+        assert!(
+            lim.last_gr_db < -0.9,
+            "expected ~-1.0 dB gain reduction on 0 dBTP 12 kHz 45° tone, got {:.2} dB",
+            lim.last_gr_db
+        );
+
+        // Case 2: Worst-case [+1, +1, -1, -1] intersample burst (+3.01 dBTP = 1.4142)
+        lim.reset();
+        let mut burst = vec![0.0_f32; frames * 2];
+        let pattern = [1.0_f32, 1.0, -1.0, -1.0];
+        for i in 0..frames {
+            let s = pattern[i & 3];
+            burst[i * 2] = s;
+            burst[i * 2 + 1] = s;
+        }
+        lim.process_interleaved(&mut burst, 2, true);
+        let burst_l: Vec<f32> = burst.chunks_exact(2).skip(512).map(|f| f[0]).collect();
+        let tp_burst = eval_true_peak_16x(&burst_l);
+        assert!(
+            tp_burst <= 0.897,
+            "[+1,+1,-1,-1] +3 dBTP burst exceeded -1.0 dBTP ceiling! Measured true peak = {tp_burst:.5} ({:+.2} dBTP)",
+            20.0 * tp_burst.log10()
+        );
+
+        // Case 3: Normal -3 dBFS 1 kHz sine passes completely untouched (0.0 dB GR)
+        lim.reset();
+        let mut clean = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let s = 0.707 * (TAU * 1000.0 * i as f32 / sr).sin();
+            clean[i * 2] = s;
+            clean[i * 2 + 1] = s;
+        }
+        lim.process_interleaved(&mut clean, 2, true);
+        assert!(
+            lim.last_gr_db.abs() < 0.01,
+            "expected 0 dB GR on -3 dBFS sine, got {:.2} dB",
+            lim.last_gr_db
+        );
+    }
+
+    #[test]
     fn bypass_is_bit_transparent() {
         let sr = 48000.0;
         let mut engine = TunerDspEngine::new(sr, 2);
@@ -630,7 +748,7 @@ Filter 3: OFF PK Fc 8000 Hz Gain 4.0 dB Q 1.50
         let mut dev = DeviceConfig::new("dev-atmos", "Soundcore Q45");
         dev.active_slot = ProfileSlot::Movie;
         dev.active_profile_mut().hrir_path = atmos.to_string_lossy().to_string();
-        engine.apply_params(&DspParamsPod::from_device(&dev));
+        engine.apply_params_sync(&DspParamsPod::from_device(&dev));
         assert!(engine.virtualizer.is_using_measured_hrir());
 
         // Process 0.1s (10 x 480-frame blocks) and verify latency-free finite output & fast runtime

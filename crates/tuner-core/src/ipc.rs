@@ -10,7 +10,7 @@
 use crate::dsp::biquad::FilterKind;
 use crate::dsp::spectrum::SPECTRUM_BANDS;
 use crate::profile::{AudioProfile, DeviceConfig, IntelligentEqMode, ProfileSlot, MAX_PARAMETRIC_BANDS};
-use crate::{device_id_hash, extract_endpoint_guid};
+use crate::{device_id_hash, extract_endpoint_guid_str};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -409,8 +409,7 @@ impl SharedMemory {
     /// Find existing slot index for `endpoint_id`, or allocate a free slot (slot 0 is reserved as fallback).
     pub fn publish_device(&self, endpoint_id: &str, params: &DspParamsPod) -> usize {
         let full_hash = device_id_hash(endpoint_id);
-        let guid = extract_endpoint_guid(endpoint_id);
-        let guid_hash = device_id_hash(&guid);
+        let guid_hash = device_id_hash(extract_endpoint_guid_str(endpoint_id));
         let block = self.block();
 
         // Look for an existing slot matching this device
@@ -435,7 +434,7 @@ impl SharedMemory {
     /// Publish fallback default parameters to slot 0 (used if an unknown device connects).
     pub fn publish_default(&self, endpoint_id: &str, params: &DspParamsPod) {
         let full_hash = device_id_hash(endpoint_id);
-        let guid_hash = device_id_hash(&extract_endpoint_guid(endpoint_id));
+        let guid_hash = device_id_hash(extract_endpoint_guid_str(endpoint_id));
         self.block().active_default_hash.store(full_hash, Ordering::Release);
         self.write_slot(0, full_hash, guid_hash, params);
     }
@@ -455,12 +454,13 @@ impl SharedMemory {
     }
 
     /// Locate the best slot index for an APO endpoint ID (falls back to slot 0 if not yet registered).
+    /// Strictly zero-allocation so it is safe to call from the real-time audio callback.
     pub fn resolve_slot_for_endpoint(&self, endpoint_id: &str) -> usize {
         if endpoint_id.is_empty() {
             return 0;
         }
         let full_hash = device_id_hash(endpoint_id);
-        let guid_hash = device_id_hash(&extract_endpoint_guid(endpoint_id));
+        let guid_hash = device_id_hash(extract_endpoint_guid_str(endpoint_id));
         let block = self.block();
         for i in 1..MAX_DEVICE_SLOTS {
             let h = block.slots[i].device_hash.load(Ordering::Acquire);
