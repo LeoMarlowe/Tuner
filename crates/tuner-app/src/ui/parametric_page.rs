@@ -69,6 +69,7 @@ pub fn show_parametric_page(
                     q: 1.41,
                 });
                 device.parametric_enabled = true;
+                mark_custom_if_needed(&mut device.parametric_preset_name);
                 ev.changed = true;
             }
         });
@@ -79,13 +80,22 @@ pub fn show_parametric_page(
         // Quick Headphone Target Calibration bar + Load/Export .txt controls
         ui.horizontal(|ui| {
             ui.label(RichText::new("Headphone target").font(medium(13.0)).color(SECONDARY));
+            let selected_label = if !device.parametric_preset_name.is_empty() {
+                device.parametric_preset_name.clone()
+            } else if !device.parametric_bands.is_empty() {
+                format!("Custom ({} bands)", device.parametric_bands.len())
+            } else {
+                "None (select headphone EQ...)".to_string()
+            };
+            let selected_color = if !device.parametric_bands.is_empty() { IVORY } else { SECONDARY };
             egui::ComboBox::from_id_salt("headphone-preset-combo")
-                .width(280.0)
-                .selected_text(RichText::new("Select measured headphone EQ...").font(body(12.8)).color(IVORY))
+                .width(305.0)
+                .selected_text(RichText::new(selected_label).font(body(12.8)).color(selected_color))
                 .show_ui(ui, |ui| {
                     for preset in HEADPHONE_PRESETS {
+                        let is_selected = device.parametric_preset_name == preset.name;
                         if ui
-                            .selectable_label(false, preset.name)
+                            .selectable_label(is_selected, preset.name)
                             .on_hover_text(preset.subtitle)
                             .clicked()
                         {
@@ -94,6 +104,7 @@ pub fn show_parametric_page(
                                 device.parametric_preamp_db = p;
                             }
                             device.parametric_bands = bands;
+                            device.parametric_preset_name = preset.name.to_string();
                             device.parametric_enabled = true;
                             ev.changed = true;
                             ev.toast = Some(format!("Saved {} for {}", preset.name, device.display_name));
@@ -103,6 +114,8 @@ pub fn show_parametric_page(
                     if ui.selectable_label(false, "Clear all parametric bands").clicked() {
                         device.parametric_bands.clear();
                         device.parametric_preamp_db = 0.0;
+                        device.parametric_preset_name.clear();
+                        device.parametric_enabled = false;
                         ev.changed = true;
                         ev.toast = Some("Cleared parametric filters".into());
                     }
@@ -338,6 +351,7 @@ pub fn show_parametric_page(
                         if !bands.is_empty() {
                             let count = bands.len();
                             device.parametric_bands = bands;
+                            device.parametric_preset_name = "Custom AutoEQ".to_string();
                             device.parametric_enabled = true;
                             ev.toast = Some(format!("Imported {count} filters for {}", device.display_name));
                         } else if let Some(g) = graphic {
@@ -447,9 +461,20 @@ pub fn show_parametric_page(
 
         if let Some(idx) = remove_idx {
             device.parametric_bands.remove(idx);
+            if device.parametric_bands.is_empty() {
+                device.parametric_preset_name.clear();
+            } else {
+                mark_custom_if_needed(&mut device.parametric_preset_name);
+            }
             ev.changed = true;
         }
     });
 
     ev
+}
+
+fn mark_custom_if_needed(name: &mut String) {
+    if !name.is_empty() && !name.ends_with(" (edited)") && name != "Custom" {
+        name.push_str(" (edited)");
+    }
 }

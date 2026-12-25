@@ -340,6 +340,8 @@ pub struct DeviceConfig {
     #[serde(default)]
     pub parametric_preamp_db: f32,
     #[serde(default)]
+    pub parametric_preset_name: String,
+    #[serde(default)]
     pub parametric_bands: Vec<ParametricBand>,
 }
 
@@ -363,34 +365,43 @@ impl DeviceConfig {
             auto_hrir_performance: String::new(),
             parametric_enabled: false,
             parametric_preamp_db: 0.0,
+            parametric_preset_name: String::new(),
             parametric_bands: Vec::new(),
         }
     }
 
-    /// Promote any legacy per-profile parametric bands from older configs up to device level once.
+    /// Promote any legacy per-profile parametric bands from older configs up to device level once,
+    /// and infer the preset name if bands match a built-in target.
     pub fn migrate_legacy_parametric(&mut self) {
-        if !self.parametric_bands.is_empty() {
-            return;
-        }
-        let active_idx = self.active_slot as usize;
-        let pick_idx = if !self.profiles[active_idx].parametric_bands.is_empty() {
-            Some(active_idx)
-        } else {
-            self.profiles
-                .iter()
-                .position(|p| !p.parametric_bands.is_empty())
-        };
-        if let Some(idx) = pick_idx {
-            self.parametric_enabled = self.profiles[idx].parametric_enabled;
-            self.parametric_bands = std::mem::take(&mut self.profiles[idx].parametric_bands);
-            // If preamp was negative (typical AutoEQ calibration headroom), carry it to parametric_preamp_db
-            if self.profiles[idx].preamp_db < -0.5 {
-                self.parametric_preamp_db = self.profiles[idx].preamp_db;
-                self.profiles[idx].preamp_db = 0.0;
+        if self.parametric_bands.is_empty() {
+            let active_idx = self.active_slot as usize;
+            let pick_idx = if !self.profiles[active_idx].parametric_bands.is_empty() {
+                Some(active_idx)
+            } else {
+                self.profiles
+                    .iter()
+                    .position(|p| !p.parametric_bands.is_empty())
+            };
+            if let Some(idx) = pick_idx {
+                self.parametric_enabled = self.profiles[idx].parametric_enabled;
+                self.parametric_bands = std::mem::take(&mut self.profiles[idx].parametric_bands);
+                if self.profiles[idx].preamp_db < -0.5 {
+                    self.parametric_preamp_db = self.profiles[idx].preamp_db;
+                    self.profiles[idx].preamp_db = 0.0;
+                }
+                for p in &mut self.profiles {
+                    p.parametric_enabled = false;
+                    p.parametric_bands.clear();
+                }
             }
-            for p in &mut self.profiles {
-                p.parametric_enabled = false;
-                p.parametric_bands.clear();
+        }
+        if self.parametric_preset_name.is_empty() && !self.parametric_bands.is_empty() {
+            for preset in HEADPHONE_PRESETS {
+                let (_, bands, _) = parse_autoeq_text(preset.autoeq_txt);
+                if bands == self.parametric_bands {
+                    self.parametric_preset_name = preset.name.to_string();
+                    break;
+                }
             }
         }
     }

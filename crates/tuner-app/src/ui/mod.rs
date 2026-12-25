@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use tuner_core::ipc::{now_millis, ApoTelemetryPod, DspParamsPod, SharedMemory};
 use tuner_core::profile::{discover_hrirs, DeviceConfig, HrirEntry, TunerStore};
 
-const TITLE_BAR: f32 = 38.0;
+const TITLE_BAR: f32 = 44.0;
 const RESIZE_EDGE: f32 = 6.0;
 const SCROLL_GUTTER: f32 = 12.0;
 
@@ -257,6 +257,7 @@ impl TunerApp {
                             dev.parametric_preamp_db = g;
                         }
                         dev.parametric_bands = bands;
+                        dev.parametric_preset_name = q45.name.to_string();
                         dev.parametric_enabled = true;
                     }
                 }
@@ -824,7 +825,7 @@ impl eframe::App for TunerApp {
             return;
         }
 
-        // Left navigation rail
+        // Left navigation rail (aligned cleanly to the same 16px left edge as the title-bar brand mark)
         egui::SidePanel::left("nav-rail")
             .exact_width(244.0)
             .resizable(false)
@@ -832,7 +833,7 @@ impl eframe::App for TunerApp {
             .frame(Frame::none().inner_margin(Margin {
                 left: 16.0,
                 right: 10.0,
-                top: 2.0,
+                top: 6.0,
                 bottom: 16.0,
             }))
             .show(ctx, |ui| self.navigation_rail(ui));
@@ -842,7 +843,7 @@ impl eframe::App for TunerApp {
             .frame(Frame::none().inner_margin(Margin {
                 left: 20.0,
                 right: 16.0,
-                top: 4.0,
+                top: 6.0,
                 bottom: 0.0,
             }))
             .show(ctx, |ui| {
@@ -867,18 +868,7 @@ impl eframe::App for TunerApp {
 
 impl TunerApp {
     fn navigation_rail(&mut self, ui: &mut Ui) {
-        // Brand Header
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-            brand_mark(ui.painter(), rect);
-            ui.add_space(6.0);
-            ui.label(RichText::new("Tuner").font(display(21.0)).color(IVORY));
-        });
-        ui.add_space(20.0);
-
-        // Active Audio Device Switcher Pill
+        // Active Audio Device Switcher Pill (aligned with the page header across the top row)
         let (dev_name, dev_meta, is_hp, apo_attached) = match self.current_device_info() {
             Some(d) => (
                 d.friendly_name.clone(),
@@ -1454,6 +1444,11 @@ impl TunerApp {
                             if !bands.is_empty() {
                                 let count = bands.len();
                                 dev.parametric_bands = bands;
+                                dev.parametric_preset_name = path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Imported AutoEQ")
+                                    .to_string();
                                 dev.parametric_enabled = true;
                                 let name = dev.display_name.clone();
                                 self.toast(format!("Saved {count} parametric filters for {name}"));
@@ -1496,6 +1491,9 @@ impl TunerApp {
         }
         if ev.changed {
             self.publish_active_device();
+            if ev.toast.is_some() {
+                self.save_now();
+            }
         }
         if let Some(msg) = ev.toast {
             self.toast(msg);
@@ -1731,9 +1729,24 @@ fn title_bar(ui: &mut Ui, resizing: bool) -> bool {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
 
+    // Integrated brand mark + wordmark in the top-left chrome (aligned to 16px sidebar edge & window controls)
+    let cy = rect.center().y + 2.0;
+    let mark = Rect::from_min_size(pos2(rect.left() + 16.0, cy - 13.0), vec2(26.0, 26.0));
+    brand_mark(ui.painter(), mark);
+    text_at(
+        ui,
+        ui.painter(),
+        pos2(mark.right() + 9.0, cy),
+        Align2::LEFT_CENTER,
+        "Tuner",
+        display(16.5),
+        IVORY,
+        140.0,
+    );
+
     let size = 28.0;
     let gap = 8.0;
-    let y = rect.center().y + 2.0;
+    let y = cy;
     let mut x = rect.right() - 14.0 - size * 0.5;
     for control in ["close", "maximize", "minimize"] {
         let btn = Rect::from_center_size(pos2(x, y), vec2(size, size));
