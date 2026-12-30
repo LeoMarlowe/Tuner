@@ -120,6 +120,7 @@ fn main() -> Result<()> {
             .with_title("Tuner")
             .with_decorations(false)
             .with_transparent(true)
+            .with_taskbar(true)
             .with_inner_size(init_size)
             .with_min_inner_size([960.0, 640.0])
             .with_icon(theme::app_icon()),

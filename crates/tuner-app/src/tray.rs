@@ -37,8 +37,29 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Locate the running tray daemon window (checks top-level hidden window first, plus legacy `HWND_MESSAGE`).
+#[cfg(windows)]
+fn find_tray_daemon_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, HWND_MESSAGE};
+    let cls = wide(TRAY_WINDOW_CLASS);
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                return Some(hwnd);
+            }
+        }
+        if let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, None, PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                return Some(hwnd);
+            }
+        }
+    }
+    None
+}
+
 /// Ensure the lightweight pure-Win32 tray daemon is running in the background.
-/// Safe to call on GUI startup; no-op if already running or during headless screenshot runs.
+/// Safe to call on GUI startup; pings an existing daemon to self-heal its tray icon if needed.
 pub fn ensure_tray_daemon_running() {
     #[cfg(windows)]
     {
@@ -46,15 +67,14 @@ pub fn ensure_tray_daemon_running() {
             return;
         }
         use std::os::windows::process::CommandExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-        let cls = wide(TRAY_WINDOW_CLASS);
-        let existing = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) };
-        if let Ok(hwnd) = existing {
-            if !hwnd.0.is_null() {
-                return;
+        if let Some(hwnd) = find_tray_daemon_hwnd() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_TRAY_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
             }
+            return;
         }
         if let Ok(exe) = std::env::current_exe() {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -72,15 +92,11 @@ pub fn ensure_tray_daemon_running() {
 pub fn notify_tray_reload() {
     #[cfg(windows)]
     {
-        use windows::core::PCWSTR;
         use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-        let cls = wide(TRAY_WINDOW_CLASS);
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() {
-                    let _ = PostMessageW(hwnd, WM_TRAY_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
-                }
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        if let Some(hwnd) = find_tray_daemon_hwnd() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_TRAY_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -90,15 +106,11 @@ pub fn notify_tray_reload() {
 pub fn notify_tray_quit() {
     #[cfg(windows)]
     {
-        use windows::core::PCWSTR;
         use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-        let cls = wide(TRAY_WINDOW_CLASS);
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() {
-                    let _ = PostMessageW(hwnd, WM_TRAY_DESTROY, WPARAM(0), LPARAM(0));
-                }
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        if let Some(hwnd) = find_tray_daemon_hwnd() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_TRAY_DESTROY, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -202,14 +214,174 @@ fn trim_working_set() {
     }
 }
 
-/// Build a crisp 32x32 Win32 HICON matching Tuner's acoustic medallion logo.
+/// Promote Tuner's Windows 11 tray icon out of the hidden overflow chevron (`^`) on first registration,
+/// ONLY if the user hasn't already made an explicit visibility choice (`IsPromoted` value is absent).
+/// If the user ever intentionally hides Tuner in Windows Settings (`IsPromoted = 0`), we strictly respect it!
+#[cfg(windows)]
+fn promote_tray_icon_if_unset() {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let root_path = wide(r"Control Panel\NotifyIconSettings");
+    let exe_val_name = wide("ExecutablePath");
+    let promoted_val_name = wide("IsPromoted");
+
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(root_path.as_ptr()),
+            0,
+            KEY_READ,
+            &mut root,
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 128];
+            let mut sub_len = sub_buf.len() as u32;
+            if RegEnumKeyExW(
+                root,
+                idx,
+                PWSTR(sub_buf.as_mut_ptr()),
+                &mut sub_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut sub = HKEY::default();
+            if RegOpenKeyExW(
+                root,
+                PCWSTR(sub_buf.as_ptr()),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                &mut sub,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut sz = 0u32;
+            let matches_exe = if RegQueryValueExW(
+                sub,
+                PCWSTR(exe_val_name.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut sz),
+            )
+            .is_ok()
+                && ty == REG_SZ
+                && sz >= 2
+            {
+                let mut raw = vec![0u8; sz as usize];
+                if RegQueryValueExW(
+                    sub,
+                    PCWSTR(exe_val_name.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(raw.as_mut_ptr()),
+                    Some(&mut sz),
+                )
+                .is_ok()
+                {
+                    let u16s: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let trimmed = u16s.split(|&c| c == 0).next().unwrap_or(&[]);
+                    String::from_utf16_lossy(trimmed).eq_ignore_ascii_case(&exe_str)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if matches_exe {
+                // Only set IsPromoted = 1 when Windows hasn't recorded an explicit user preference yet.
+                let mut p_sz = 0u32;
+                let has_pref = RegQueryValueExW(
+                    sub,
+                    PCWSTR(promoted_val_name.as_ptr()),
+                    None,
+                    None,
+                    None,
+                    Some(&mut p_sz),
+                )
+                .is_ok();
+                if !has_pref {
+                    let one = 1u32.to_le_bytes();
+                    let _ = RegSetValueExW(
+                        sub,
+                        PCWSTR(promoted_val_name.as_ptr()),
+                        0,
+                        REG_DWORD,
+                        Some(&one),
+                    );
+                }
+            }
+            let _ = RegCloseKey(sub);
+        }
+        let _ = RegCloseKey(root);
+    }
+}
+
+/// Build a crisp DPI-aware Win32 HICON matching Tuner's acoustic medallion logo.
+/// For the active state, loads our embedded multi-resolution `Tuner.ico` (Resource ID 1) at exact
+/// Windows small-icon DPI dimensions so it stays razor-sharp even on dark taskbars.
 #[cfg(windows)]
 unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, GetSystemMetrics, LoadImageW, HICON, ICONINFO, IMAGE_ICON,
+        LR_DEFAULTCOLOR, SM_CXSMICON, SM_CYSMICON,
+    };
+
+    if active {
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            // Owned copy (no LR_SHARED) so `DestroyIcon` in cleanup is always safe.
+            if let Ok(h) = LoadImageW(
+                hinst,
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !h.is_invalid() {
+                    return HICON(h.0);
+                }
+            }
+        }
+    }
 
     let size = 32i32;
     let bmi = BITMAPINFO {
@@ -227,7 +399,7 @@ unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessa
 
     let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let Ok(hbm_color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
-        return windows::Win32::UI::WindowsAndMessaging::HICON::default();
+        return HICON::default();
     };
 
     if !bits_ptr.is_null() {
@@ -245,22 +417,24 @@ unsafe fn create_tray_hicon(active: bool) -> windows::Win32::UI::WindowsAndMessa
                 let ang = dy.atan2(dx);
                 let in_arc = ang.abs() < 0.9 || (std::f32::consts::PI - ang.abs()) < 0.9;
 
-                let (mut r, mut g, mut b) = (22.0_f32, 22.0_f32, 26.0_f32);
+                // Subtle rim highlight so the icon remains clearly visible on pitch-black taskbars
+                let rim = ((sdf + 1.1).abs() < 0.75) as u8 as f32;
+                let (mut r, mut g, mut b) = (26.0_f32 + rim * 28.0, 26.0_f32 + rim * 28.0, 32.0_f32 + rim * 32.0);
                 if dist < 3.6 {
                     let k = (3.6 - dist).clamp(0.0, 1.0);
-                    let core_v = if active { 245.0 } else { 130.0 };
+                    let core_v = if active { 250.0 } else { 150.0 };
                     r = r * (1.0 - k) + core_v * k;
                     g = g * (1.0 - k) + core_v * k;
                     b = b * (1.0 - k) + core_v * k;
-                } else if in_arc && ((dist - 7.8).abs() < 1.3 || (dist - 11.4).abs() < 1.2) {
+                } else if in_arc && ((dist - 7.8).abs() < 1.4 || (dist - 11.4).abs() < 1.3) {
                     if active {
                         r = 95.0;
-                        g = 176.0;
+                        g = 180.0;
                         b = 255.0;
                     } else {
-                        r = 105.0;
-                        g = 105.0;
-                        b = 112.0;
+                        r = 128.0;
+                        g = 128.0;
+                        b = 136.0;
                     }
                 }
 
@@ -312,9 +486,10 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
+        WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     // Single tray daemon instance guard
@@ -341,6 +516,8 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         dev_rx: mpsc::Receiver<DeviceEvent>,
         icon_active: windows::Win32::UI::WindowsAndMessaging::HICON,
         icon_bypassed: windows::Win32::UI::WindowsAndMessaging::HICON,
+        wm_taskbar_created: u32,
+        tray_added: bool,
         menu_hwnd: Option<HWND>,
         cleaned_up: bool,
     }
@@ -497,7 +674,7 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
             self.select_profile(hwnd, next);
         }
 
-        unsafe fn refresh_tray_icon(&self, hwnd: HWND) {
+        unsafe fn refresh_tray_icon(&mut self, hwnd: HWND) {
             let (name, slot, enabled) = self.active_state();
             let tip = format!(
                 "Tuner — {} ({}{})",
@@ -509,7 +686,8 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                 cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
-                uFlags: NIF_TIP | NIF_ICON,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY_ICON,
                 hIcon: if enabled {
                     self.icon_active
                 } else {
@@ -518,7 +696,22 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
                 ..Default::default()
             };
             set_tooltip(&mut nid, &tip);
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+
+            if self.tray_added {
+                if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                    return;
+                }
+                // Explorer/taskbar dropped our icon (e.g., Windhawk reload or explorer.exe restart) -> self-heal!
+                self.tray_added = false;
+            }
+            promote_tray_icon_if_unset();
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.tray_added = true;
+                promote_tray_icon_if_unset();
+            } else if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                // Spurious TaskbarCreated (e.g. monitor plug) while icon was still registered
+                self.tray_added = true;
+            }
         }
 
         unsafe fn cleanup(&mut self, hwnd: HWND) {
@@ -572,8 +765,19 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         }
         let ctx = &mut *ptr;
 
+        // Re-register tray icon automatically whenever Explorer/taskbar restarts or reloads!
+        if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
+            ctx.tray_added = false;
+            ctx.refresh_tray_icon(hwnd);
+            return LRESULT(0);
+        }
+
         match msg {
             WM_TIMER => {
+                // Self-heal tray icon if early boot raced ahead of Explorer taskbar initialization
+                if !ctx.tray_added {
+                    ctx.refresh_tray_icon(hwnd);
+                }
                 // Keep ISO 226 Fletcher-Munson loudness synced to Windows master volume even while tray'd
                 if !ctx.active_endpoint_id.is_empty() {
                     let vol = get_endpoint_master_volume(&ctx.active_endpoint_id);
@@ -685,20 +889,24 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
         };
         RegisterClassW(&wc);
 
+        // Use a hidden top-level tool window (NOT HWND_MESSAGE!) so Windows delivers
+        // `TaskbarCreated` broadcasts whenever explorer.exe or taskbar mods restart!
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(wide("TunerTray").as_ptr()),
-            WINDOW_STYLE(0),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            HWND_MESSAGE,
+            None,
             None,
             hinst,
             None,
         )?;
+        let wm_taskbar_created =
+            RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr()));
 
         let (dev_tx, dev_rx) = mpsc::channel();
         let hwnd_raw = hwnd.0 as isize;
@@ -739,25 +947,15 @@ pub fn run_tray_daemon(data_dir: PathBuf) -> anyhow::Result<()> {
             dev_rx,
             icon_active,
             icon_bypassed,
+            wm_taskbar_created,
+            tray_added: false,
             menu_hwnd: None,
             cleaned_up: false,
         });
         let ctx_ptr = Box::into_raw(ctx);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
 
-        // Register notification icon first, then populate live state
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: icon_active,
-            ..Default::default()
-        };
-        set_tooltip(&mut nid, "Tuner — Audio Engine");
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
+        // Load config/devices and add tray icon cleanly (auto-promotes on first run & self-heals via timer/TaskbarCreated)
         (*ctx_ptr).sync_from_disk_and_devices(hwnd);
         let _ = SetTimer(hwnd, 1, 1000, None);
         trim_working_set();
